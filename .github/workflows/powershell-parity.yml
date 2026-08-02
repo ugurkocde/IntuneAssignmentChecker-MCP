@@ -10,6 +10,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/powershell-parity.yml"
+      - ".github/workflows/publish-npm.yml"
   pull_request:
     branches: [main]
     paths:
@@ -19,6 +20,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/powershell-parity.yml"
+      - ".github/workflows/publish-npm.yml"
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:

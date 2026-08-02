@@ -285,6 +285,6 @@ the variable is configured, the PowerShell-side cross-repository job is safely
 skipped; local parity and the PowerShell fixture-drift test remain active.
 
 This automation detects and blocks behavioral drift. It deliberately does not
-translate arbitrary PowerShell into TypeScript or publish an npm release; a
-reviewed MCP package release is still required before users receive a changed
-implementation.
+translate arbitrary PowerShell into TypeScript. After a reviewed version change
+is released on GitHub, the npm publication is performed by the provenance-enabled
+workflow documented in [RELEASING.md](RELEASING.md).
