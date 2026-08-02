@@ -72,7 +72,7 @@ jobs:
           git merge-base --is-ancestor "$POWERSHELL_SHA" refs/remotes/origin/main
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: npm
