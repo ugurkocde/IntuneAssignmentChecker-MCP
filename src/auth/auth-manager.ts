@@ -8,12 +8,8 @@ import {
   type AccountInfo,
   type AuthenticationResult,
   type Configuration,
+  type ICachePlugin,
 } from "@azure/msal-node";
-import {
-  DataProtectionScope,
-  PersistenceCachePlugin,
-  PersistenceCreator,
-} from "@azure/msal-node-extensions";
 import open from "open";
 
 import { type AppConfig, CORE_GRAPH_SCOPES, GUID_PATTERN } from "../config.js";
@@ -301,12 +297,17 @@ export class AuthManager {
   private async createApplication(): Promise<InitializedAuth> {
     if (this.config.clientId === null) throw new AuthConfigurationError();
 
-    let cachePlugin: PersistenceCachePlugin | undefined;
+    let cachePlugin: ICachePlugin | undefined;
     let cacheBackend: CacheBackend = "memory";
     let cacheProtected = false;
     let cacheWarning: string | null = null;
 
     try {
+      const {
+        DataProtectionScope,
+        PersistenceCachePlugin,
+        PersistenceCreator,
+      } = await import("@azure/msal-node-extensions");
       const cacheDirectory = getCacheDirectory();
       await mkdir(cacheDirectory, { recursive: true, mode: 0o700 });
       if (platform() !== "win32") await chmod(cacheDirectory, 0o700);
