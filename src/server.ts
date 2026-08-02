@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -15,6 +16,10 @@ import { GraphRequestError } from "./graph/errors.js";
 import { PolicyCategorySchema } from "./policies/categories.js";
 import { PolicyService } from "./policies/policy-service.js";
 import { quoteUntrusted, redactSensitiveText } from "./security/sanitize.js";
+
+const packageMetadata = createRequire(import.meta.url)("../package.json") as {
+  readonly version: string;
+};
 
 export interface ServerDependencies {
   readonly config: AppConfig;
@@ -140,7 +145,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
   });
   const server = new McpServer({
     name: "intune-assignment-checker-mcp",
-    version: "0.1.0",
+    version: packageMetadata.version,
   });
 
   server.registerTool(

@@ -4,6 +4,11 @@ A local, read-only Model Context Protocol server for inspecting and explaining M
 
 This repository is the TypeScript port and MCP surface. The existing PowerShell product remains separate and is the behavioral reference for assignment resolution.
 
+[![Intune Assignment Checker MCP overview](https://raw.githubusercontent.com/ugurkocde/IntuneAssignmentChecker-MCP/main/docs/images/mcp-overview.png)](https://intuneassignmentchecker.ugurkoc.de/mcp)
+
+Explore the installation guide and security model at
+[intuneassignmentchecker.ugurkoc.de/mcp](https://intuneassignmentchecker.ugurkoc.de/mcp).
+
 ## Current implementation
 
 The first delegated vertical slice is implemented:
@@ -19,7 +24,10 @@ The first delegated vertical slice is implemented:
 - Opaque, one-time, tenant-bound MCP cursors; raw Graph `@odata.nextLink` values never enter model context.
 - Explicit partial-coverage and delegated-RBAC uncertainty reporting.
 
-The one production app registration has been created and its public-client ID is embedded. The npm package has not been published yet; source builds can be tested without providing a client ID. The code contains no second development registration.
+The one production app registration has been created, its public-client ID is
+embedded, and the package is available from npm. The code contains no second
+development registration. The embedded client ID also makes source builds
+testable without supplying a separate registration.
 
 ## Architecture
 
