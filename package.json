@@ -1,0 +1,67 @@
+{
+  "name": "intune-assignment-checker-mcp",
+  "version": "0.1.0",
+  "description": "Read-only local MCP server for explaining Microsoft Intune assignments.",
+  "homepage": "https://github.com/ugurkocde/IntuneAssignmentChecker-MCP#readme",
+  "bugs": {
+    "url": "https://github.com/ugurkocde/IntuneAssignmentChecker-MCP/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ugurkocde/IntuneAssignmentChecker-MCP.git"
+  },
+  "type": "module",
+  "bin": {
+    "intune-assignment-checker-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test",
+    "dev": "tsx src/index.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint .",
+    "login": "tsx src/index.ts login",
+    "logout": "tsx src/index.ts logout",
+    "parity:check": "node scripts/sync-powershell-parity-fixtures.mjs --check",
+    "parity:sync": "node scripts/sync-powershell-parity-fixtures.mjs",
+    "prepack": "npm run build",
+    "start": "node dist/index.js",
+    "status": "tsx src/index.ts status",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "intune",
+    "mcp",
+    "microsoft-graph"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@azure/msal-node": "5.4.3",
+    "@azure/msal-node-extensions": "5.3.4",
+    "@modelcontextprotocol/server": "2.0.0",
+    "open": "11.0.0",
+    "zod": "4.2.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.32.0",
+    "@modelcontextprotocol/client": "2.0.0",
+    "@types/node": "22.17.0",
+    "eslint": "9.32.0",
+    "prettier": "3.6.2",
+    "tsx": "4.20.3",
+    "typescript": "5.9.2",
+    "typescript-eslint": "8.39.0",
+    "vitest": "3.2.7"
+  }
+}

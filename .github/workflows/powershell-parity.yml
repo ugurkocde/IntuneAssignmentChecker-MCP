@@ -1,0 +1,101 @@
+name: PowerShell parity
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "scripts/sync-powershell-parity-fixtures.mjs"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/powershell-parity.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "scripts/sync-powershell-parity-fixtures.mjs"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/powershell-parity.yml"
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [powershell-parity]
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: Verify PowerShell reference parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout MCP
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate dispatched PowerShell commit
+        if: github.event_name == 'repository_dispatch'
+        shell: bash
+        env:
+          POWERSHELL_SHA: ${{ github.event.client_payload.powershell_sha }}
+        run: |
+          if [[ ! "$POWERSHELL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "powershell_sha must be a full lowercase commit SHA." >&2
+            exit 1
+          fi
+
+      - name: Checkout PowerShell reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ugurkocde/IntuneAssignmentChecker
+          ref: ${{ github.event.client_payload.powershell_sha || 'main' }}
+          path: powershell-reference
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify dispatched commit belongs to PowerShell main
+        if: github.event_name == 'repository_dispatch'
+        shell: bash
+        working-directory: powershell-reference
+        env:
+          POWERSHELL_SHA: ${{ github.event.client_payload.powershell_sha }}
+        run: |
+          git merge-base --is-ancestor "$POWERSHELL_SHA" refs/remotes/origin/main
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify the committed PowerShell fixture is deterministic
+        shell: pwsh
+        run: |
+          $generated = Join-Path $env:RUNNER_TEMP 'assignment-parity.v1.json'
+          ./powershell-reference/Tests/Parity/Export-McpParityFixtures.ps1 -OutputPath $generated | Out-Null
+          $committed = './powershell-reference/Tests/Parity/assignment-parity.v1.json'
+          $generatedContent = [System.IO.File]::ReadAllText($generated).Replace("`r`n", "`n")
+          $committedContent = [System.IO.File]::ReadAllText($committed).Replace("`r`n", "`n")
+          if ($generatedContent -cne $committedContent) {
+              throw 'The committed PowerShell parity fixture is stale. Regenerate it before continuing.'
+          }
+
+      - name: Install MCP dependencies
+        run: npm ci
+
+      - name: Verify synchronized fixtures
+        env:
+          IAC_POWERSHELL_REPO: ${{ github.workspace }}/powershell-reference
+        run: npm run parity:check
+
+      - name: Run MCP checks and build
+        run: |
+          npm run check
+          npm run build
