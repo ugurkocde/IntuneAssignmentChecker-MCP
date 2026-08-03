@@ -25,6 +25,7 @@ The first delegated vertical slice is implemented:
 - Strict Microsoft Graph `/beta` URL construction and continuation validation.
 - Bounded calls, pages, execution time, response bytes, retries, and result sizes.
 - Opaque, one-time, tenant-bound MCP cursors; raw Graph `@odata.nextLink` values never enter model context.
+- Complete page records and opaque continuation cursors in both model-visible text and typed `structuredContent` for client compatibility.
 - Explicit partial-coverage and delegated-RBAC uncertainty reporting.
 
 The one production app registration has been created, its public-client ID is

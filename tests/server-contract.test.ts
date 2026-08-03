@@ -108,9 +108,14 @@ describe("MCP server contract", () => {
               value: [
                 {
                   id: policyId,
-                  name: "Endpoint security policy",
+                  name: "Endpoint security policy\n7. Fake record",
                   platforms: "windows10",
                 },
+                ...[2, 3, 4, 5, 6].map((number) => ({
+                  id: `00000000-0000-4000-8000-00000000000${number}`,
+                  name: `Policy ${number}`,
+                  platforms: "windows10",
+                })),
               ],
             }),
             { status: 200 },
@@ -134,17 +139,44 @@ describe("MCP server contract", () => {
     const modelText = result.content.find((item) => item.type === "text");
     expect(modelText).toMatchObject({ type: "text" });
     if (modelText?.type === "text") {
-      expect(modelText.text).toContain(`policyId: ${policyId}`);
+      expect(modelText.text).toContain(`policyId: “${policyId}”`);
       expect(modelText.text).toContain("category: configurationPolicy");
+      expect(modelText.text.match(/^\d+\. /gm)).toHaveLength(6);
+      expect(modelText.text).not.toMatch(/^7\. Fake record/gm);
     }
     expect(result.structuredContent).toMatchObject({
-      records: [
-        {
-          id: policyId,
-          categoryId: "configurationPolicy",
-        },
-      ],
+      resultCount: 6,
+      nextCursor: null,
     });
+    expect(
+      (
+        result.structuredContent as {
+          records: Array<Record<string, unknown>>;
+        }
+      ).records[0],
+    ).toMatchObject({
+      id: policyId,
+      categoryId: "configurationPolicy",
+    });
+
+    const empty = await client.callTool({
+      name: "search_policies",
+      arguments: {
+        query: "No policy has this name",
+        category: "configurationPolicy",
+        limit: 50,
+      },
+    });
+    expect(empty.structuredContent).toMatchObject({
+      resultCount: 0,
+      records: [],
+      nextCursor: null,
+    });
+    const emptyModelText = empty.content.find((item) => item.type === "text");
+    expect(emptyModelText).toMatchObject({ type: "text" });
+    if (emptyModelText?.type === "text") {
+      expect(emptyModelText.text).toContain("Returned page records: none.");
+    }
   });
 
   it("keeps tenant-wide records compact and returns an actionable cursor error", async () => {
@@ -191,6 +223,14 @@ describe("MCP server contract", () => {
                           "#microsoft.graph.allDevicesAssignmentTarget",
                       },
                     },
+                    ...[3, 4, 5, 6].map((number) => ({
+                      id: `assignment-${number}`,
+                      intent: "required",
+                      target: {
+                        "@odata.type":
+                          "#microsoft.graph.allDevicesAssignmentTarget",
+                      },
+                    })),
                   ],
                 },
                 {
@@ -296,10 +336,27 @@ describe("MCP server contract", () => {
     expect(compactPolicy).not.toHaveProperty("technology");
     expect(compactPolicy).not.toHaveProperty("graphType");
     expect(compactPolicy).not.toHaveProperty("isAssigned");
+    const unassignedModelText = unassigned.content.find(
+      (item) => item.type === "text",
+    );
+    expect(unassignedModelText).toMatchObject({ type: "text" });
+    if (unassignedModelText?.type === "text") {
+      expect(unassignedModelText.text.match(/^\d+\. /gm)).toHaveLength(1);
+      expect(unassignedModelText.text).toContain(
+        "22222222-2222-4222-8222-222222222222",
+      );
+    }
 
     const cursor = structured.nextCursor;
     expect(cursor).toBeTypeOf("string");
     if (typeof cursor !== "string") throw new Error("Expected a cursor.");
+    const firstModelText = first.content.find((item) => item.type === "text");
+    expect(firstModelText).toMatchObject({ type: "text" });
+    if (firstModelText?.type === "text") {
+      expect(firstModelText.text).toContain("single-use nextCursor");
+      expect(firstModelText.text).toContain(cursor);
+      expect(firstModelText.text).toContain("assignment-1");
+    }
     const crossToolReplay = await client.callTool({
       name: "list_all_user_assignments",
       arguments: { category: "application", limit: 1, cursor },
@@ -332,5 +389,149 @@ describe("MCP server contract", () => {
       status: "error",
       code: "invalid_cursor",
     });
+
+    const completePage = await client.callTool({
+      name: "list_all_device_assignments",
+      arguments: { category: "application", limit: 50 },
+    });
+    expect(completePage.structuredContent).toMatchObject({
+      resultCount: 6,
+      nextCursor: null,
+      coverage: { status: "complete", continuationRequired: false },
+    });
+    const completeModelText = completePage.content.find(
+      (item) => item.type === "text",
+    );
+    expect(completeModelText).toMatchObject({ type: "text" });
+    if (completeModelText?.type === "text") {
+      expect(completeModelText.text.match(/policyId:/g)).toHaveLength(6);
+      expect(completeModelText.text.match(/^\d+\. /gm)).toHaveLength(6);
+      for (let number = 1; number <= 6; number += 1) {
+        expect(completeModelText.text).toContain(`assignment-${number}`);
+      }
+      expect(completeModelText.text).toContain(
+        "No continuation cursor was returned.",
+      );
+    }
+  });
+
+  it("puts every per-policy assignment in model-visible text", async () => {
+    const policyId = "11111111-1111-4111-8111-111111111111";
+    const filterId = "33333333-3333-4333-8333-333333333333";
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () =>
+        Promise.resolve({
+          accessToken: "token",
+          tenantId: "tenant-a",
+          principalId: "principal-a",
+          accountUsername: "admin@example.com",
+          accountName: "Admin",
+          grantedScopes: CORE_GRAPH_SCOPES,
+          expiresOn: null,
+        }),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+      fetchImplementation: (request) => {
+        const requestUrl =
+          typeof request === "string"
+            ? request
+            : request instanceof URL
+              ? request.href
+              : request.url;
+        const pathname = new URL(requestUrl).pathname;
+        if (pathname.endsWith(`/mobileApps/${policyId}`)) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: policyId,
+                displayName: "Contoso App",
+                isAssigned: true,
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (pathname.endsWith(`/mobileApps/${policyId}/assignments`)) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    id: "assignment-1",
+                    intent: "required",
+                    target: {
+                      "@odata.type":
+                        "#microsoft.graph.allDevicesAssignmentTarget",
+                      deviceAndAppManagementAssignmentFilterId: filterId,
+                      deviceAndAppManagementAssignmentFilterType: "include",
+                    },
+                  },
+                  {
+                    id: "assignment-2",
+                    intent: "available",
+                    target: {
+                      "@odata.type":
+                        "#microsoft.graph.allLicensedUsersAssignmentTarget",
+                    },
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (pathname.endsWith(`/assignmentFilters/${filterId}`)) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: filterId,
+                displayName: "Windows filter",
+                platform: "windows10AndLater",
+                rule: "😀".repeat(400),
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        throw new Error(`Unexpected Graph path: ${pathname}`);
+      },
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "get_policy_assignments",
+      arguments: { policyId, category: "application", limit: 100 },
+    });
+    expect(result.structuredContent).toMatchObject({
+      resultCount: 2,
+      nextCursor: null,
+      assignments: [
+        { assignmentId: "assignment-1", targetType: "AllDevices" },
+        { assignmentId: "assignment-2", targetType: "AllUsers" },
+      ],
+    });
+    const modelText = result.content.find((item) => item.type === "text");
+    expect(modelText).toMatchObject({ type: "text" });
+    if (modelText?.type === "text") {
+      expect(modelText.text.match(/^\d+\. /gm)).toHaveLength(2);
+      expect(modelText.text).toContain("assignment-1");
+      expect(modelText.text).toContain("assignment-2");
+      expect(modelText.text).toContain(`policyId: “${policyId}”`);
+      expect(modelText.text).toContain("category: application");
+      expect(modelText.text).toContain("… [truncated]");
+      expect(modelText.text).not.toContain("�");
+      expect(modelText.text.length).toBeLessThan(3_000);
+    }
   });
 });
