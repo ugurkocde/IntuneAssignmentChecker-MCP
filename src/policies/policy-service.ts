@@ -18,6 +18,7 @@ import {
   readObject,
 } from "./normalize-assignment.js";
 import type {
+  AllDeviceAssignmentsResult,
   Coverage,
   CoverageSource,
   PolicyAssignmentsResult,
@@ -41,6 +42,13 @@ export interface SearchPoliciesInput {
 export interface GetPolicyAssignmentsInput {
   readonly policyId: string;
   readonly category: PolicyCategory;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+
+export interface ListAllDeviceAssignmentsInput {
+  readonly category?: PolicyCategory;
+  readonly platform?: string;
   readonly limit: number;
   readonly cursor?: string;
 }
@@ -75,6 +83,30 @@ interface AssignmentCursorState {
   nextLink: string | null;
   collectionComplete: boolean;
   pending: Record<string, unknown>[];
+  coverage: CoverageSource[];
+}
+
+interface AllDeviceCriteria {
+  readonly category: PolicyCategory | null;
+  readonly platform: string | null;
+}
+
+interface PendingAssignmentRecord {
+  readonly policy: PolicySummary;
+  readonly assignment: Record<string, unknown>;
+}
+
+interface ExpandedAssignmentPage {
+  readonly policy: PolicySummary;
+  readonly nextLink: string;
+}
+
+interface AllDeviceAssignmentCursorState {
+  readonly criteria: AllDeviceCriteria;
+  categoryIndex: number;
+  nextLink: string | null;
+  pending: PendingAssignmentRecord[];
+  assignmentPages: ExpandedAssignmentPage[];
   coverage: CoverageSource[];
 }
 
@@ -153,6 +185,7 @@ function makeCoverage(
     readonly expected: readonly PolicyCategory[];
     readonly completed: readonly PolicyCategory[];
   },
+  continuationRequired = false,
 ): Coverage {
   const categoryIds = new Set(POLICY_CATEGORIES.map((category) => category.id));
   const failures = sources.filter((source) =>
@@ -183,7 +216,10 @@ function makeCoverage(
   ).length;
   return {
     status:
-      failures.length === 0 && pendingCategories === 0 ? "complete" : "partial",
+      failures.length === 0 && pendingCategories === 0 && !continuationRequired
+        ? "complete"
+        : "partial",
+    continuationRequired,
     authorizationContext: "delegated_may_be_rbac_filtered",
     successfulCategories,
     failedCategories: failedCategoryIds.size,
@@ -193,6 +229,28 @@ function makeCoverage(
     failedSources: failures.length,
     sources,
   };
+}
+
+function isAllDevicesAssignment(assignment: Record<string, unknown>): boolean {
+  const targetType = sanitizeGraphText(
+    readObject(assignment.target)["@odata.type"],
+    200,
+  );
+  return (
+    targetType?.toLowerCase().includes("alldevicesassignmenttarget") === true
+  );
+}
+
+function readExpandedAssignments(
+  raw: Record<string, unknown>,
+): Record<string, unknown>[] {
+  return Array.isArray(raw.assignments)
+    ? raw.assignments.map((assignment) => readObject(assignment))
+    : [];
+}
+
+function hasExpandedAssignments(raw: Record<string, unknown>): boolean {
+  return Array.isArray(raw.assignments);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -327,12 +385,16 @@ export class PolicyService {
     const nextCursor = hasMore
       ? this.dependencies.cursorStore.create("searchPolicies", partition, state)
       : null;
-    const coverage = makeCoverage(state.coverage, {
-      expected: categories.map((category) => category.id),
-      completed: categories
-        .slice(0, state.categoryIndex)
-        .map((category) => category.id),
-    });
+    const coverage = makeCoverage(
+      state.coverage,
+      {
+        expected: categories.map((category) => category.id),
+        completed: categories
+          .slice(0, state.categoryIndex)
+          .map((category) => category.id),
+      },
+      hasMore,
+    );
     return {
       schemaVersion: 1,
       status: coverage.status === "complete" ? "ok" : "partial",
@@ -453,12 +515,226 @@ export class PolicyService {
           state,
         )
       : null;
-    const coverage = makeCoverage(state.coverage);
+    const coverage = makeCoverage(state.coverage, undefined, hasMore);
     return {
       schemaVersion: 1,
       status: coverage.status === "complete" ? "ok" : "partial",
       tenantId,
       policy: state.policy,
+      assignments,
+      resultCount: assignments.length,
+      nextCursor,
+      coverage,
+      graphUsage: client.budget.snapshot(),
+    };
+  }
+
+  async listAllDeviceAssignments(
+    accessToken: string,
+    authorization: AuthorizationPartition,
+    input: ListAllDeviceAssignmentsInput,
+  ): Promise<AllDeviceAssignmentsResult> {
+    const { tenantId } = authorization;
+    const partition = cursorPartition(authorization);
+    const client = this.createClient(accessToken);
+    let state: AllDeviceAssignmentCursorState;
+
+    if (input.cursor !== undefined) {
+      state =
+        this.dependencies.cursorStore.consume<AllDeviceAssignmentCursorState>(
+          "allDeviceAssignments",
+          partition,
+          input.cursor,
+          (candidate) =>
+            this.validateAllDeviceContinuation(candidate.criteria, input),
+        );
+    } else {
+      state = {
+        criteria: {
+          category: input.category ?? null,
+          platform: input.platform?.trim() || null,
+        },
+        categoryIndex: 0,
+        nextLink: null,
+        pending: [],
+        assignmentPages: [],
+        coverage: [],
+      };
+    }
+
+    const categories =
+      state.criteria.category === null
+        ? POLICY_CATEGORIES
+        : [getCategoryDefinition(state.criteria.category)];
+    if (input.cursor !== undefined) {
+      const currentCategory = categories[state.categoryIndex];
+      if (currentCategory !== undefined) {
+        clearRetriedExecutionBudget(state.coverage, currentCategory.id);
+      }
+      const currentAssignmentPage = state.assignmentPages[0];
+      if (currentAssignmentPage !== undefined) {
+        clearRetriedExecutionBudget(
+          state.coverage,
+          `${currentAssignmentPage.policy.categoryId}:assignments`,
+        );
+      }
+    }
+
+    let stoppedByBudget = false;
+    while (state.pending.length < input.limit) {
+      const expandedAssignmentPage = state.assignmentPages[0];
+      if (expandedAssignmentPage !== undefined) {
+        const source = `${expandedAssignmentPage.policy.categoryId}:assignments`;
+        try {
+          const page = await client.getPage<Record<string, unknown>>({
+            nextLink: expandedAssignmentPage.nextLink,
+          });
+          for (const assignment of page.value) {
+            if (isAllDevicesAssignment(assignment)) {
+              state.pending.push({
+                policy: expandedAssignmentPage.policy,
+                assignment,
+              });
+            }
+          }
+          upsertCoverage(
+            state.coverage,
+            successfulSource(source, page.requestId),
+          );
+          if (page.nextLink === null) state.assignmentPages.shift();
+          else {
+            state.assignmentPages[0] = {
+              policy: expandedAssignmentPage.policy,
+              nextLink: page.nextLink,
+            };
+          }
+        } catch (error: unknown) {
+          if (
+            error instanceof GraphRequestError &&
+            error.isAuthenticationError
+          ) {
+            throw error;
+          }
+          upsertCoverage(state.coverage, failedSource(source, error));
+          if (error instanceof GraphBudgetError) {
+            stoppedByBudget = true;
+            break;
+          }
+          state.assignmentPages.shift();
+        }
+        continue;
+      }
+
+      const definition = categories[state.categoryIndex];
+      if (definition === undefined) break;
+      try {
+        const page = await client.getPage<Record<string, unknown>>(
+          state.nextLink === null
+            ? {
+                path: definition.path,
+                query: {
+                  $select: definition.select,
+                  $expand: `assignments($select=${definition.assignmentSelect})`,
+                  ...(definition.id === "application"
+                    ? { $filter: "isAssigned eq true" }
+                    : {}),
+                  $top: 50,
+                },
+              }
+            : { nextLink: state.nextLink },
+        );
+        upsertCoverage(
+          state.coverage,
+          successfulSource(definition.id, page.requestId),
+        );
+        for (const raw of page.value) {
+          const policy = normalizePolicy(definition, raw);
+          if (
+            policy === null ||
+            !matchesPolicy(policy, "", state.criteria.platform)
+          ) {
+            continue;
+          }
+          if (!hasExpandedAssignments(raw)) {
+            upsertCoverage(state.coverage, {
+              source: `${definition.id}:expandedAssignments`,
+              status: "failed",
+              code: "missing_expanded_assignments",
+              requestIds: page.requestId === null ? [] : [page.requestId],
+            });
+            continue;
+          }
+          for (const assignment of readExpandedAssignments(raw)) {
+            if (isAllDevicesAssignment(assignment)) {
+              state.pending.push({ policy, assignment });
+            }
+          }
+          const expandedNextLink = raw["assignments@odata.nextLink"];
+          if (typeof expandedNextLink === "string") {
+            state.assignmentPages.push({
+              policy,
+              nextLink: expandedNextLink,
+            });
+          }
+        }
+        state.nextLink = page.nextLink;
+        if (page.nextLink === null) state.categoryIndex += 1;
+      } catch (error: unknown) {
+        if (error instanceof GraphRequestError && error.isAuthenticationError) {
+          throw error;
+        }
+        upsertCoverage(state.coverage, failedSource(definition.id, error));
+        if (error instanceof GraphBudgetError) {
+          stoppedByBudget = true;
+          break;
+        }
+        state.nextLink = null;
+        state.categoryIndex += 1;
+      }
+    }
+
+    const pending = state.pending.splice(0, input.limit);
+    const lookups = await this.resolveAssignmentLookups(
+      client,
+      pending.map((item) => item.assignment),
+      state.coverage,
+    );
+    const assignments = pending.map((item) =>
+      normalizeAssignmentRecord({
+        tenantId,
+        policy: item.policy,
+        assignment: item.assignment,
+        lookups,
+        source: "MicrosoftGraphExpandedAssignments",
+      }),
+    );
+    const hasMore =
+      state.pending.length > 0 ||
+      state.assignmentPages.length > 0 ||
+      state.nextLink !== null ||
+      state.categoryIndex < categories.length ||
+      stoppedByBudget;
+    const nextCursor = hasMore
+      ? this.dependencies.cursorStore.create(
+          "allDeviceAssignments",
+          partition,
+          state,
+        )
+      : null;
+    const coverage = makeCoverage(
+      state.coverage,
+      {
+        expected: categories.map((category) => category.id),
+        completed: categories
+          .slice(0, state.categoryIndex)
+          .map((category) => category.id),
+      },
+      hasMore,
+    );
+    return {
+      schemaVersion: 1,
+      status: coverage.status === "complete" ? "ok" : "partial",
+      tenantId,
       assignments,
       resultCount: assignments.length,
       nextCursor,
@@ -488,6 +764,19 @@ export class PolicyService {
         (input.platform.trim() || null) !== criteria.platform)
     ) {
       throw new Error("The cursor does not match the supplied search filters.");
+    }
+  }
+
+  private validateAllDeviceContinuation(
+    criteria: AllDeviceCriteria,
+    input: ListAllDeviceAssignmentsInput,
+  ): void {
+    if (
+      (input.category !== undefined && input.category !== criteria.category) ||
+      (input.platform !== undefined &&
+        (input.platform.trim() || null) !== criteria.platform)
+    ) {
+      throw new Error("The cursor does not match the supplied filters.");
     }
   }
 

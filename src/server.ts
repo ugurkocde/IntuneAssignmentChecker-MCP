@@ -55,6 +55,20 @@ function toolResult(
   };
 }
 
+function describeCoverage(coverage: {
+  readonly status: string;
+  readonly continuationRequired?: boolean;
+  readonly failedSources?: number;
+}): string {
+  if (
+    coverage.continuationRequired === true &&
+    (coverage.failedSources ?? 0) === 0
+  ) {
+    return "Coverage is paginated; follow the returned cursor before treating the result as complete.";
+  }
+  return `Coverage: ${coverage.status}.`;
+}
+
 function authRequiredResult(error: AuthRequiredError | AuthConfigurationError) {
   const notConfigured = error instanceof AuthConfigurationError;
   return toolResult(
@@ -178,7 +192,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "Search Intune policies",
       description:
-        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. Results can be RBAC-filtered for the signed-in administrator.",
+        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. Every record returns an id and categoryId; pass those values as policyId and category to get_policy_assignments. Results can be RBAC-filtered for the signed-in administrator.",
       inputSchema: z.object({
         query: z.string().max(200).optional(),
         category: PolicyCategorySchema.optional(),
@@ -206,15 +220,70 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
           },
         );
         const examples = result.records
-          .slice(0, 10)
-          .map((record) => quoteUntrusted(record.displayName))
+          .slice(0, 5)
+          .map(
+            (record) =>
+              `${quoteUntrusted(record.displayName)} [policyId: ${record.id}; category: ${record.categoryId}]`,
+          )
           .join(", ");
         const continuation =
           result.nextCursor === null
             ? ""
             : " More records are available through the returned cursor.";
         return toolResult(
-          `Found ${result.resultCount} matching record${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}.`}${continuation} Coverage: ${result.coverage.status}.`,
+          `Found ${result.resultCount} matching record${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}. Use policyId and category together with get_policy_assignments.`}${continuation} ${describeCoverage(result.coverage)}`,
+          result as unknown as Record<string, unknown>,
+        );
+      } catch (error: unknown) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_all_device_assignments",
+    {
+      title: "List assignments targeting All Devices",
+      description:
+        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, coverage, and an opaque continuation cursor.",
+      inputSchema: z.object({
+        category: PolicyCategorySchema.optional(),
+        platform: z.string().max(100).optional(),
+        limit: z.number().int().min(1).max(200).default(50),
+        cursor: z.string().min(20).max(128).optional(),
+      }),
+      outputSchema: GenericOutputSchema,
+      annotations: readOnlyAnnotations,
+    },
+    async ({ category, platform, limit, cursor }) => {
+      try {
+        const access = await auth.getAccessContext({
+          allowInteractive: dependencies.config.autoSignIn,
+        });
+        const result = await policyService.listAllDeviceAssignments(
+          access.accessToken,
+          { tenantId: access.tenantId, principalId: access.principalId },
+          {
+            limit,
+            ...(category === undefined ? {} : { category }),
+            ...(platform === undefined ? {} : { platform }),
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+        );
+        const examples = result.assignments
+          .slice(0, 5)
+          .map((assignment) => {
+            const intent =
+              assignment.intent === null ? "no intent" : assignment.intent;
+            return `${quoteUntrusted(assignment.policyName)} [policyId: ${assignment.policyId}; category: ${assignment.categoryId}; intent: ${quoteUntrusted(intent)}]`;
+          })
+          .join(", ");
+        const continuation =
+          result.nextCursor === null
+            ? ""
+            : " More records are available through the returned cursor; call this tool again with that cursor.";
+        return toolResult(
+          `Found ${result.resultCount} direct All Devices assignment${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}.`}${continuation} ${describeCoverage(result.coverage)}`,
           result as unknown as Record<string, unknown>,
         );
       } catch (error: unknown) {
@@ -258,7 +327,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
             ? ""
             : " More assignments are available through the returned cursor.";
         return toolResult(
-          `${quoteUntrusted(result.policy.displayName)} has ${result.resultCount} assignment record${result.resultCount === 1 ? "" : "s"} in this page.${continuation} Coverage: ${result.coverage.status}.`,
+          `${quoteUntrusted(result.policy.displayName)} has ${result.resultCount} assignment record${result.resultCount === 1 ? "" : "s"} in this page.${continuation} ${describeCoverage(result.coverage)}`,
           result as unknown as Record<string, unknown>,
         );
       } catch (error: unknown) {

@@ -15,6 +15,7 @@ export interface CoverageSource {
 
 export interface Coverage {
   readonly status: "complete" | "partial";
+  readonly continuationRequired: boolean;
   readonly authorizationContext: "delegated_may_be_rbac_filtered";
   readonly successfulCategories: number;
   readonly failedCategories: number;
@@ -75,6 +76,21 @@ export interface PolicyAssignmentsResult {
   readonly status: "ok" | "partial";
   readonly tenantId: string;
   readonly policy: PolicySummary;
+  readonly assignments: readonly AssignmentRecord[];
+  readonly resultCount: number;
+  readonly nextCursor: string | null;
+  readonly coverage: Coverage;
+  readonly graphUsage: {
+    readonly calls: number;
+    readonly pages: number;
+    readonly elapsedMs: number;
+  };
+}
+
+export interface AllDeviceAssignmentsResult {
+  readonly schemaVersion: 1;
+  readonly status: "ok" | "partial";
+  readonly tenantId: string;
   readonly assignments: readonly AssignmentRecord[];
   readonly resultCount: number;
   readonly nextCursor: string | null;

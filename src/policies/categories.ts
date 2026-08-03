@@ -72,7 +72,7 @@ export const POLICY_CATEGORIES: readonly PolicyCategoryDefinition[] = [
     path: "/deviceAppManagement/mobileAppConfigurations",
     nameProperty: "displayName",
     select: "id,displayName,roleScopeTagIds",
-    assignmentSelect: "id,intent,target",
+    assignmentSelect: "id,target",
   },
 ] as const;
 

@@ -30,4 +30,13 @@ describe("policy category adapters", () => {
       roleScopeTagIds: ["0"],
     });
   });
+
+  it("does not request unsupported intent data for app configuration assignments", () => {
+    expect(getCategoryDefinition("application").assignmentSelect).toBe(
+      "id,intent,target",
+    );
+    expect(getCategoryDefinition("appConfiguration").assignmentSelect).toBe(
+      "id,target",
+    );
+  });
 });

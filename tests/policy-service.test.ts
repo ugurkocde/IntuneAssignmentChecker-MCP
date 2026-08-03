@@ -46,7 +46,8 @@ describe("PolicyService", () => {
     expect(first.nextCursor).toBeTypeOf("string");
     expect(first.nextCursor).not.toContain("Beta");
     expect(first.coverage).toMatchObject({
-      status: "complete",
+      status: "partial",
+      continuationRequired: true,
       successfulCategories: 1,
       failedCategories: 0,
       pendingCategories: 0,
@@ -71,6 +72,10 @@ describe("PolicyService", () => {
       cursor: first.nextCursor ?? "",
     });
     expect(second.records.map((item) => item.displayName)).toEqual(["Beta"]);
+    expect(second.coverage).toMatchObject({
+      status: "complete",
+      continuationRequired: false,
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -383,5 +388,357 @@ describe("PolicyService", () => {
     );
     expect(result.assignments).toHaveLength(21);
     expect(result.assignments[20]?.targetName).toBeNull();
+  });
+
+  it("lists applications directly assigned to All Devices in one expanded scan", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      expect(url.pathname).toBe("/beta/deviceAppManagement/mobileApps");
+      expect(url.searchParams.get("$filter")).toBe("isAssigned eq true");
+      expect(url.searchParams.get("$top")).toBe("50");
+      expect(url.searchParams.get("$expand")).toBe(
+        "assignments($select=id,intent,target)",
+      );
+      return Promise.resolve(
+        json({
+          value: [
+            {
+              "@odata.type": "#microsoft.graph.win32LobApp",
+              id: policyId,
+              displayName: "Contoso App",
+              isAssigned: true,
+              roleScopeTagIds: ["0"],
+              assignments: [
+                {
+                  id: "group-assignment",
+                  intent: "required",
+                  target: {
+                    "@odata.type": "#microsoft.graph.groupAssignmentTarget",
+                    groupId,
+                  },
+                },
+                {
+                  id: "all-devices-assignment",
+                  intent: "available",
+                  target: {
+                    "@odata.type":
+                      "#microsoft.graph.allDevicesAssignmentTarget",
+                    deviceAndAppManagementAssignmentFilterId: null,
+                    deviceAndAppManagementAssignmentFilterType: "none",
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+
+    expect(result.status).toBe("ok");
+    expect(result.nextCursor).toBeNull();
+    expect(result.assignments).toHaveLength(1);
+    expect(result.assignments[0]).toMatchObject({
+      categoryId: "application",
+      policyId,
+      policyName: "Contoso App",
+      targetType: "AllDevices",
+      targetName: "All Devices",
+      intent: "available",
+      source: "MicrosoftGraphExpandedAssignments",
+    });
+  });
+
+  it("reports partial coverage when Graph omits requested assignment expansion", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      json(
+        {
+          value: [
+            {
+              id: policyId,
+              displayName: "Assigned App Without Expansion",
+              isAssigned: true,
+            },
+          ],
+        },
+        "inventory-request",
+      ),
+    );
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+
+    expect(result.status).toBe("partial");
+    expect(result.assignments).toEqual([]);
+    expect(result.coverage.sources).toContainEqual({
+      source: "application:expandedAssignments",
+      status: "failed",
+      code: "missing_expanded_assignments",
+      requestIds: ["inventory-request"],
+    });
+  });
+
+  it("returns a resumable cursor when an All Devices inventory reaches its page budget", async () => {
+    const continuation =
+      "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?$skiptoken=opaque";
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.searchParams.get("$skiptoken") === "opaque") {
+        return Promise.resolve(
+          json({
+            value: [
+              {
+                "@odata.type": "#microsoft.graph.win32LobApp",
+                id: policyId,
+                displayName: "Paged App",
+                isAssigned: true,
+                assignments: [
+                  {
+                    id: "all-devices-assignment",
+                    intent: "required",
+                    target: {
+                      "@odata.type":
+                        "#microsoft.graph.allDevicesAssignmentTarget",
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(
+        json({
+          "@odata.nextLink": continuation,
+          value: [
+            {
+              id: "44444444-4444-4444-8444-444444444444",
+              displayName: "Group-only App",
+              isAssigned: true,
+              assignments: [
+                {
+                  id: "group-assignment",
+                  target: {
+                    "@odata.type": "#microsoft.graph.groupAssignmentTarget",
+                    groupId,
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    });
+    const service = new PolicyService({
+      config: { ...loadConfig({}), graphMaxPages: 1 },
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const first = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+    expect(first.status).toBe("partial");
+    expect(first.assignments).toEqual([]);
+    expect(first.nextCursor).toBeTypeOf("string");
+
+    const second = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      {
+        category: "application",
+        limit: 50,
+        cursor: first.nextCursor ?? "",
+      },
+    );
+    expect(second.status).toBe("ok");
+    expect(second.nextCursor).toBeNull();
+    expect(second.assignments[0]).toMatchObject({
+      policyName: "Paged App",
+      targetType: "AllDevices",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses assignment expansion safely across every default category", async () => {
+    const requestedUrls: URL[] = [];
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      requestedUrls.push(new URL(requestUrl));
+      return Promise.resolve(json({ value: [] }));
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      { limit: 50 },
+    );
+
+    expect(result.status).toBe("ok");
+    expect(result.coverage).toMatchObject({
+      status: "complete",
+      continuationRequired: false,
+      successfulCategories: 5,
+      totalCategories: 5,
+    });
+    expect(requestedUrls.map((url) => url.pathname)).toEqual([
+      "/beta/deviceManagement/configurationPolicies",
+      "/beta/deviceManagement/deviceConfigurations",
+      "/beta/deviceManagement/deviceCompliancePolicies",
+      "/beta/deviceAppManagement/mobileApps",
+      "/beta/deviceAppManagement/mobileAppConfigurations",
+    ]);
+    for (const url of requestedUrls) {
+      expect(url.searchParams.get("$expand")).toMatch(
+        /^assignments\(\$select=id,/,
+      );
+      expect(url.searchParams.get("$filter")).toBe(
+        url.pathname.endsWith("/mobileApps") ? "isAssigned eq true" : null,
+      );
+    }
+    expect(requestedUrls[4]?.searchParams.get("$expand")).toBe(
+      "assignments($select=id,target)",
+    );
+  });
+
+  it("resumes nested expanded-assignment paging without claiming complete coverage", async () => {
+    const firstNestedPage =
+      "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/11111111-1111-4111-8111-111111111111/assignments?$skiptoken=nested-1";
+    const secondNestedPage =
+      "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/11111111-1111-4111-8111-111111111111/assignments?$skiptoken=nested-2";
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.searchParams.get("$skiptoken") === "nested-1") {
+        return Promise.resolve(
+          json({
+            "@odata.nextLink": secondNestedPage,
+            value: [
+              {
+                id: "group-assignment",
+                target: {
+                  "@odata.type": "#microsoft.graph.groupAssignmentTarget",
+                  groupId,
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.searchParams.get("$skiptoken") === "nested-2") {
+        return Promise.resolve(
+          json({
+            value: [
+              {
+                id: "all-devices-assignment",
+                intent: "required",
+                target: {
+                  "@odata.type": "#microsoft.graph.allDevicesAssignmentTarget",
+                },
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(
+        json({
+          value: [
+            {
+              "@odata.type": "#microsoft.graph.win32LobApp",
+              id: policyId,
+              displayName: "Nested Paged App",
+              isAssigned: true,
+              assignments: [],
+              "assignments@odata.nextLink": firstNestedPage,
+            },
+          ],
+        }),
+      );
+    });
+    const service = new PolicyService({
+      config: { ...loadConfig({}), graphMaxPages: 2 },
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const first = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+    expect(first.assignments).toEqual([]);
+    expect(first.nextCursor).toBeTypeOf("string");
+    expect(first.coverage).toMatchObject({
+      status: "partial",
+      continuationRequired: true,
+    });
+
+    const second = await service.listAllDeviceAssignments(
+      "token",
+      authorization,
+      {
+        category: "application",
+        limit: 50,
+        cursor: first.nextCursor ?? "",
+      },
+    );
+    expect(second.nextCursor).toBeNull();
+    expect(second.coverage).toMatchObject({
+      status: "complete",
+      continuationRequired: false,
+    });
+    expect(second.assignments[0]).toMatchObject({
+      policyName: "Nested Paged App",
+      targetType: "AllDevices",
+      intent: "required",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

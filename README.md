@@ -18,6 +18,7 @@ The first delegated vertical slice is implemented:
 - OS-protected persistent MSAL cache (Windows DPAPI, macOS Keychain, or Linux libsecret), with memory-only fallback if secure persistence is unavailable.
 - `get_connection_status`.
 - `search_policies`.
+- `list_all_device_assignments` for direct All Devices policy and application targeting.
 - `get_policy_assignments`.
 - Strict Microsoft Graph `/beta` URL construction and continuation validation.
 - Bounded calls, pages, execution time, response bytes, retries, and result sizes.
