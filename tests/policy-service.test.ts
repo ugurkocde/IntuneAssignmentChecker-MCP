@@ -741,4 +741,152 @@ describe("PolicyService", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it("lists applications directly assigned to All Users without returning All Devices targets", async () => {
+    const requestUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      requestUrls.push(requestUrl);
+      return Promise.resolve(
+        json({
+          value: [
+            {
+              id: policyId,
+              displayName: "Dual-target App",
+              isAssigned: true,
+              assignments: [
+                {
+                  id: "all-users-assignment",
+                  intent: "available",
+                  target: {
+                    "@odata.type":
+                      "microsoft.graph.allLicensedUsersAssignmentTarget",
+                  },
+                },
+                {
+                  id: "all-devices-assignment",
+                  intent: "required",
+                  target: {
+                    "@odata.type":
+                      "#microsoft.graph.allDevicesAssignmentTarget",
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.listAllUserAssignments(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+
+    expect(result.status).toBe("ok");
+    expect(result.assignments).toHaveLength(1);
+    expect(result.assignments[0]).toMatchObject({
+      policyName: "Dual-target App",
+      targetType: "AllUsers",
+      targetName: "All Users",
+      intent: "available",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(requestUrls[0] ?? "").searchParams.get("$filter")).toBe(
+      "isAssigned eq true",
+    );
+  });
+
+  it("lists only policies with an empty assignment collection", async () => {
+    const unassignedId = "55555555-5555-4555-8555-555555555555";
+    const requestUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      requestUrls.push(requestUrl);
+      return Promise.resolve(
+        json({
+          value: [
+            {
+              id: policyId,
+              displayName: "Assigned App",
+              isAssigned: true,
+              assignments: [
+                {
+                  id: "all-users-assignment",
+                  target: {
+                    "@odata.type":
+                      "#microsoft.graph.allLicensedUsersAssignmentTarget",
+                  },
+                },
+              ],
+            },
+            {
+              id: unassignedId,
+              displayName: "Unassigned App",
+              isAssigned: false,
+              assignments: [],
+            },
+            {
+              id: "66666666-6666-4666-8666-666666666666",
+              displayName: "Paged Assigned App",
+              isAssigned: false,
+              assignments: [],
+              "assignments@odata.nextLink":
+                "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/66666666-6666-4666-8666-666666666666/assignments?$skiptoken=opaque",
+            },
+          ],
+        }),
+      );
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.listUnassignedPolicies(
+      "token",
+      authorization,
+      { category: "application", limit: 50 },
+    );
+
+    expect(result.status).toBe("partial");
+    expect(result.nextCursor).toBeNull();
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({
+      id: unassignedId,
+      displayName: "Unassigned App",
+      categoryId: "application",
+      isAssigned: false,
+    });
+    expect(result.coverage.sources).toContainEqual(
+      expect.objectContaining({
+        source: "application:expandedAssignments",
+        status: "failed",
+        code: "truncated_expanded_assignments",
+      }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestUrl = new URL(requestUrls[0] ?? "");
+    expect(requestUrl.searchParams.get("$filter")).toBeNull();
+    expect(requestUrl.searchParams.get("$expand")).toBe(
+      "assignments($select=id,intent,target)",
+    );
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "intune-assignment-checker-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read-only local MCP server for explaining Microsoft Intune assignments.",
   "homepage": "https://github.com/ugurkocde/IntuneAssignmentChecker-MCP#readme",
   "bugs": {

@@ -7,6 +7,15 @@ interface CursorEntry<T> {
   readonly value: T;
 }
 
+export class CursorError extends Error {
+  readonly code = "invalid_cursor";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "CursorError";
+  }
+}
+
 export class CursorStore {
   private readonly entries = new Map<string, CursorEntry<unknown>>();
 
@@ -44,7 +53,7 @@ export class CursorStore {
       entry.kind !== kind ||
       entry.authorizationPartition !== authorizationPartition
     ) {
-      throw new Error(
+      throw new CursorError(
         "The continuation cursor is invalid, expired, already used, or belongs to another authorization context.",
       );
     }

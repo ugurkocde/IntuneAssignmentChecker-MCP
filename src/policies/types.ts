@@ -101,3 +101,20 @@ export interface AllDeviceAssignmentsResult {
     readonly elapsedMs: number;
   };
 }
+
+export type AllUserAssignmentsResult = AllDeviceAssignmentsResult;
+
+export interface UnassignedPoliciesResult {
+  readonly schemaVersion: 1;
+  readonly status: "ok" | "partial";
+  readonly tenantId: string;
+  readonly records: readonly PolicySummary[];
+  readonly resultCount: number;
+  readonly nextCursor: string | null;
+  readonly coverage: Coverage;
+  readonly graphUsage: {
+    readonly calls: number;
+    readonly pages: number;
+    readonly elapsedMs: number;
+  };
+}

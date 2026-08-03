@@ -11,10 +11,15 @@ import {
   MultipleAccountsError,
 } from "./auth/errors.js";
 import { type AppConfig, GUID_PATTERN } from "./config.js";
-import { CursorStore } from "./cursors/cursor-store.js";
+import { CursorError, CursorStore } from "./cursors/cursor-store.js";
 import { GraphRequestError } from "./graph/errors.js";
 import { PolicyCategorySchema } from "./policies/categories.js";
 import { PolicyService } from "./policies/policy-service.js";
+import type {
+  AllDeviceAssignmentsResult,
+  Coverage,
+  UnassignedPoliciesResult,
+} from "./policies/types.js";
 import { quoteUntrusted, redactSensitiveText } from "./security/sanitize.js";
 
 const packageMetadata = createRequire(import.meta.url)("../package.json") as {
@@ -60,13 +65,135 @@ function describeCoverage(coverage: {
   readonly continuationRequired?: boolean;
   readonly failedSources?: number;
 }): string {
-  if (
-    coverage.continuationRequired === true &&
-    (coverage.failedSources ?? 0) === 0
-  ) {
-    return "Coverage is paginated; follow the returned cursor before treating the result as complete.";
+  const details = [`Coverage: ${coverage.status}.`];
+  if (coverage.continuationRequired === true) {
+    details.push(
+      "The result is paginated; follow the returned cursor before treating it as complete.",
+    );
   }
-  return `Coverage: ${coverage.status}.`;
+  if ((coverage.failedSources ?? 0) > 0) {
+    details.push(`${coverage.failedSources} source(s) failed.`);
+  }
+  return details.join(" ");
+}
+
+function countValues(values: readonly (string | null)[]) {
+  const counts = new Map<string | null, number>();
+  for (const value of values) {
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((left, right) => {
+      const countDifference = right.count - left.count;
+      if (countDifference !== 0) return countDifference;
+      if (left.value === right.value) return 0;
+      if (left.value === null) return 1;
+      if (right.value === null) return -1;
+      return left.value.localeCompare(right.value);
+    });
+}
+
+function compactCoverage(coverage: Coverage): Coverage {
+  return {
+    status: coverage.status,
+    continuationRequired: coverage.continuationRequired,
+    authorizationContext: coverage.authorizationContext,
+    successfulCategories: coverage.successfulCategories,
+    failedCategories: coverage.failedCategories,
+    pendingCategories: coverage.pendingCategories,
+    totalCategories: coverage.totalCategories,
+    successfulSources: coverage.successfulSources,
+    failedSources: coverage.failedSources,
+    sources: coverage.sources.map((source) => ({
+      source: source.source,
+      status: source.status,
+      code: source.code,
+      requestIds: [...source.requestIds],
+    })),
+  };
+}
+
+function compactTargetAssignments(result: AllDeviceAssignmentsResult) {
+  const assignments = result.assignments.map((assignment) => ({
+    policyId: assignment.policyId,
+    policyName: assignment.policyName,
+    categoryId: assignment.categoryId,
+    platform: assignment.platform,
+    roleScopeTagIds: assignment.roleScopeTagIds,
+    assignmentId: assignment.assignmentId,
+    targetType: assignment.targetType,
+    intent: assignment.intent,
+    filter:
+      assignment.filterId === null
+        ? null
+        : {
+            id: assignment.filterId,
+            name: assignment.filterName,
+            mode: assignment.filterMode,
+            rule: assignment.filterRule,
+            platform: assignment.filterPlatform,
+          },
+  }));
+  return {
+    schemaVersion: result.schemaVersion,
+    status: result.status,
+    tenantId: result.tenantId,
+    resultCount: assignments.length,
+    nextCursor: result.nextCursor,
+    coverage: compactCoverage(result.coverage),
+    graphUsage: {
+      calls: result.graphUsage.calls,
+      pages: result.graphUsage.pages,
+      elapsedMs: result.graphUsage.elapsedMs,
+      scope: "thisToolCallOnly",
+    },
+    pageSummary: {
+      assignmentRecords: result.assignments.length,
+      uniquePolicies: new Set(
+        result.assignments.map((assignment) => assignment.policyId),
+      ).size,
+      byCategory: countValues(
+        result.assignments.map((assignment) => assignment.categoryId),
+      ),
+      byIntent: countValues(
+        result.assignments.map((assignment) => assignment.intent),
+      ),
+    },
+    assignments,
+  };
+}
+
+function compactUnassignedPolicies(result: UnassignedPoliciesResult) {
+  const records = result.records.map((record) => ({
+    id: record.id,
+    displayName: record.displayName,
+    categoryId: record.categoryId,
+    platform: record.platform,
+    roleScopeTagIds: record.roleScopeTagIds,
+  }));
+  return {
+    schemaVersion: result.schemaVersion,
+    status: result.status,
+    tenantId: result.tenantId,
+    resultCount: records.length,
+    nextCursor: result.nextCursor,
+    coverage: compactCoverage(result.coverage),
+    graphUsage: {
+      calls: result.graphUsage.calls,
+      pages: result.graphUsage.pages,
+      elapsedMs: result.graphUsage.elapsedMs,
+      scope: "thisToolCallOnly",
+    },
+    pageSummary: {
+      policies: result.records.length,
+      byCategory: countValues(
+        result.records.map((record) => record.categoryId),
+      ),
+      byPlatform: countValues(result.records.map((record) => record.platform)),
+    },
+    records,
+  };
 }
 
 function authRequiredResult(error: AuthRequiredError | AuthConfigurationError) {
@@ -99,6 +226,20 @@ function errorResult(error: unknown) {
       message: error.message,
       correlationId,
     });
+  }
+  if (error instanceof CursorError) {
+    const message =
+      "The continuation cursor is invalid, expired, already used, or does not match this request. Start the tool call again without a cursor.";
+    return toolResult(
+      message,
+      {
+        status: "error",
+        code: error.code,
+        message,
+        correlationId,
+      },
+      true,
+    );
   }
   if (error instanceof GraphRequestError) {
     if (error.isAuthenticationError) {
@@ -245,7 +386,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "List assignments targeting All Devices",
       description:
-        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, coverage, and an opaque continuation cursor.",
+        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
       inputSchema: z.object({
         category: PolicyCategorySchema.optional(),
         platform: z.string().max(100).optional(),
@@ -284,7 +425,119 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
             : " More records are available through the returned cursor; call this tool again with that cursor.";
         return toolResult(
           `Found ${result.resultCount} direct All Devices assignment${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}.`}${continuation} ${describeCoverage(result.coverage)}`,
-          result as unknown as Record<string, unknown>,
+          compactTargetAssignments(result) as unknown as Record<
+            string,
+            unknown
+          >,
+        );
+      } catch (error: unknown) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_all_user_assignments",
+    {
+      title: "List assignments targeting All Users",
+      description:
+        "Lists policies and applications that directly target All Users. For questions about apps assigned to All Users, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
+      inputSchema: z.object({
+        category: PolicyCategorySchema.optional(),
+        platform: z.string().max(100).optional(),
+        limit: z.number().int().min(1).max(200).default(50),
+        cursor: z.string().min(20).max(128).optional(),
+      }),
+      outputSchema: GenericOutputSchema,
+      annotations: readOnlyAnnotations,
+    },
+    async ({ category, platform, limit, cursor }) => {
+      try {
+        const access = await auth.getAccessContext({
+          allowInteractive: dependencies.config.autoSignIn,
+        });
+        const result = await policyService.listAllUserAssignments(
+          access.accessToken,
+          { tenantId: access.tenantId, principalId: access.principalId },
+          {
+            limit,
+            ...(category === undefined ? {} : { category }),
+            ...(platform === undefined ? {} : { platform }),
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+        );
+        const examples = result.assignments
+          .slice(0, 5)
+          .map((assignment) => {
+            const intent =
+              assignment.intent === null ? "no intent" : assignment.intent;
+            return `${quoteUntrusted(assignment.policyName)} [policyId: ${assignment.policyId}; category: ${assignment.categoryId}; intent: ${quoteUntrusted(intent)}]`;
+          })
+          .join(", ");
+        const continuation =
+          result.nextCursor === null
+            ? ""
+            : " More records are available through the returned cursor; call this tool again with that cursor.";
+        return toolResult(
+          `Found ${result.resultCount} direct All Users assignment${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}.`}${continuation} ${describeCoverage(result.coverage)}`,
+          compactTargetAssignments(result) as unknown as Record<
+            string,
+            unknown
+          >,
+        );
+      } catch (error: unknown) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_unassigned_policies",
+    {
+      title: "List unassigned Intune policies",
+      description:
+        "Lists supported Intune policies and applications whose assignment collection is empty. For unassigned apps, set category to application. Results include stable policy IDs, category IDs, platform metadata, pageSummary, explicit coverage, and an opaque continuation cursor. graphUsage describes only the current tool call; resultCount is the number of records on this page.",
+      inputSchema: z.object({
+        category: PolicyCategorySchema.optional(),
+        platform: z.string().max(100).optional(),
+        limit: z.number().int().min(1).max(200).default(50),
+        cursor: z.string().min(20).max(128).optional(),
+      }),
+      outputSchema: GenericOutputSchema,
+      annotations: readOnlyAnnotations,
+    },
+    async ({ category, platform, limit, cursor }) => {
+      try {
+        const access = await auth.getAccessContext({
+          allowInteractive: dependencies.config.autoSignIn,
+        });
+        const result = await policyService.listUnassignedPolicies(
+          access.accessToken,
+          { tenantId: access.tenantId, principalId: access.principalId },
+          {
+            limit,
+            ...(category === undefined ? {} : { category }),
+            ...(platform === undefined ? {} : { platform }),
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+        );
+        const examples = result.records
+          .slice(0, 5)
+          .map(
+            (record) =>
+              `${quoteUntrusted(record.displayName)} [policyId: ${record.id}; category: ${record.categoryId}]`,
+          )
+          .join(", ");
+        const continuation =
+          result.nextCursor === null
+            ? ""
+            : " More records are available through the returned cursor; call this tool again with that cursor.";
+        return toolResult(
+          `Found ${result.resultCount} unassigned record${result.resultCount === 1 ? "" : "s"}${examples === "" ? "." : `: ${examples}.`}${continuation} ${describeCoverage(result.coverage)}`,
+          compactUnassignedPolicies(result) as unknown as Record<
+            string,
+            unknown
+          >,
         );
       } catch (error: unknown) {
         return errorResult(error);

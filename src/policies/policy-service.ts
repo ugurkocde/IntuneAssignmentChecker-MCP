@@ -1,5 +1,5 @@
 import { GUID_PATTERN, type AppConfig } from "../config.js";
-import type { CursorStore } from "../cursors/cursor-store.js";
+import { CursorError, type CursorStore } from "../cursors/cursor-store.js";
 import { GraphClient } from "../graph/client.js";
 import { GraphBudgetError, GraphRequestError } from "../graph/errors.js";
 import { sanitizeGraphText } from "../security/sanitize.js";
@@ -19,10 +19,12 @@ import {
 } from "./normalize-assignment.js";
 import type {
   AllDeviceAssignmentsResult,
+  AllUserAssignmentsResult,
   Coverage,
   CoverageSource,
   PolicyAssignmentsResult,
   SearchPoliciesResult,
+  UnassignedPoliciesResult,
 } from "./types.js";
 
 interface PolicyServiceDependencies {
@@ -46,7 +48,7 @@ export interface GetPolicyAssignmentsInput {
   readonly cursor?: string;
 }
 
-export interface ListAllDeviceAssignmentsInput {
+export interface ListTargetAssignmentsInput {
   readonly category?: PolicyCategory;
   readonly platform?: string;
   readonly limit: number;
@@ -86,7 +88,7 @@ interface AssignmentCursorState {
   coverage: CoverageSource[];
 }
 
-interface AllDeviceCriteria {
+interface TargetAssignmentCriteria {
   readonly category: PolicyCategory | null;
   readonly platform: string | null;
 }
@@ -101,14 +103,24 @@ interface ExpandedAssignmentPage {
   readonly nextLink: string;
 }
 
-interface AllDeviceAssignmentCursorState {
-  readonly criteria: AllDeviceCriteria;
+interface TargetAssignmentCursorState {
+  readonly criteria: TargetAssignmentCriteria;
   categoryIndex: number;
   nextLink: string | null;
   pending: PendingAssignmentRecord[];
   assignmentPages: ExpandedAssignmentPage[];
   coverage: CoverageSource[];
 }
+
+interface UnassignedPolicyCursorState {
+  readonly criteria: TargetAssignmentCriteria;
+  categoryIndex: number;
+  nextLink: string | null;
+  pending: PolicySummary[];
+  coverage: CoverageSource[];
+}
+
+type TenantTargetType = "AllDevices" | "AllUsers";
 
 function upsertCoverage(
   sources: CoverageSource[],
@@ -231,14 +243,19 @@ function makeCoverage(
   };
 }
 
-function isAllDevicesAssignment(assignment: Record<string, unknown>): boolean {
-  const targetType = sanitizeGraphText(
+function isTenantTargetAssignment(
+  assignment: Record<string, unknown>,
+  targetType: TenantTargetType,
+): boolean {
+  const graphTargetType = sanitizeGraphText(
     readObject(assignment.target)["@odata.type"],
     200,
   );
-  return (
-    targetType?.toLowerCase().includes("alldevicesassignmenttarget") === true
-  );
+  const expectedGraphType =
+    targetType === "AllDevices"
+      ? "microsoft.graph.alldevicesassignmenttarget"
+      : "microsoft.graph.alllicensedusersassignmenttarget";
+  return graphTargetType?.toLowerCase().replace(/^#/, "") === expectedGraphType;
 }
 
 function readExpandedAssignments(
@@ -428,7 +445,9 @@ export class PolicyService {
             candidate.policyId !== input.policyId ||
             candidate.category !== input.category
           ) {
-            throw new Error("The cursor does not match the requested policy.");
+            throw new CursorError(
+              "The cursor does not match the requested policy.",
+            );
           }
         },
       );
@@ -532,21 +551,51 @@ export class PolicyService {
   async listAllDeviceAssignments(
     accessToken: string,
     authorization: AuthorizationPartition,
-    input: ListAllDeviceAssignmentsInput,
+    input: ListTargetAssignmentsInput,
+  ): Promise<AllDeviceAssignmentsResult> {
+    return this.listTenantTargetAssignments(
+      accessToken,
+      authorization,
+      input,
+      "AllDevices",
+      "allDeviceAssignments",
+    );
+  }
+
+  async listAllUserAssignments(
+    accessToken: string,
+    authorization: AuthorizationPartition,
+    input: ListTargetAssignmentsInput,
+  ): Promise<AllUserAssignmentsResult> {
+    return this.listTenantTargetAssignments(
+      accessToken,
+      authorization,
+      input,
+      "AllUsers",
+      "allUserAssignments",
+    );
+  }
+
+  private async listTenantTargetAssignments(
+    accessToken: string,
+    authorization: AuthorizationPartition,
+    input: ListTargetAssignmentsInput,
+    targetType: TenantTargetType,
+    cursorKind: "allDeviceAssignments" | "allUserAssignments",
   ): Promise<AllDeviceAssignmentsResult> {
     const { tenantId } = authorization;
     const partition = cursorPartition(authorization);
     const client = this.createClient(accessToken);
-    let state: AllDeviceAssignmentCursorState;
+    let state: TargetAssignmentCursorState;
 
     if (input.cursor !== undefined) {
       state =
-        this.dependencies.cursorStore.consume<AllDeviceAssignmentCursorState>(
-          "allDeviceAssignments",
+        this.dependencies.cursorStore.consume<TargetAssignmentCursorState>(
+          cursorKind,
           partition,
           input.cursor,
           (candidate) =>
-            this.validateAllDeviceContinuation(candidate.criteria, input),
+            this.validateTargetContinuation(candidate.criteria, input),
         );
     } else {
       state = {
@@ -590,7 +639,7 @@ export class PolicyService {
             nextLink: expandedAssignmentPage.nextLink,
           });
           for (const assignment of page.value) {
-            if (isAllDevicesAssignment(assignment)) {
+            if (isTenantTargetAssignment(assignment, targetType)) {
               state.pending.push({
                 policy: expandedAssignmentPage.policy,
                 assignment,
@@ -665,7 +714,7 @@ export class PolicyService {
             continue;
           }
           for (const assignment of readExpandedAssignments(raw)) {
-            if (isAllDevicesAssignment(assignment)) {
+            if (isTenantTargetAssignment(assignment, targetType)) {
               state.pending.push({ policy, assignment });
             }
           }
@@ -715,8 +764,149 @@ export class PolicyService {
       state.categoryIndex < categories.length ||
       stoppedByBudget;
     const nextCursor = hasMore
+      ? this.dependencies.cursorStore.create(cursorKind, partition, state)
+      : null;
+    const coverage = makeCoverage(
+      state.coverage,
+      {
+        expected: categories.map((category) => category.id),
+        completed: categories
+          .slice(0, state.categoryIndex)
+          .map((category) => category.id),
+      },
+      hasMore,
+    );
+    return {
+      schemaVersion: 1,
+      status: coverage.status === "complete" ? "ok" : "partial",
+      tenantId,
+      assignments,
+      resultCount: assignments.length,
+      nextCursor,
+      coverage,
+      graphUsage: client.budget.snapshot(),
+    };
+  }
+
+  async listUnassignedPolicies(
+    accessToken: string,
+    authorization: AuthorizationPartition,
+    input: ListTargetAssignmentsInput,
+  ): Promise<UnassignedPoliciesResult> {
+    const { tenantId } = authorization;
+    const partition = cursorPartition(authorization);
+    const client = this.createClient(accessToken);
+    let state: UnassignedPolicyCursorState;
+
+    if (input.cursor !== undefined) {
+      state =
+        this.dependencies.cursorStore.consume<UnassignedPolicyCursorState>(
+          "unassignedPolicies",
+          partition,
+          input.cursor,
+          (candidate) =>
+            this.validateTargetContinuation(candidate.criteria, input),
+        );
+    } else {
+      state = {
+        criteria: {
+          category: input.category ?? null,
+          platform: input.platform?.trim() || null,
+        },
+        categoryIndex: 0,
+        nextLink: null,
+        pending: [],
+        coverage: [],
+      };
+    }
+
+    const categories =
+      state.criteria.category === null
+        ? POLICY_CATEGORIES
+        : [getCategoryDefinition(state.criteria.category)];
+    if (input.cursor !== undefined) {
+      const currentCategory = categories[state.categoryIndex];
+      if (currentCategory !== undefined) {
+        clearRetriedExecutionBudget(state.coverage, currentCategory.id);
+      }
+    }
+
+    let stoppedByBudget = false;
+    while (state.pending.length < input.limit) {
+      const definition = categories[state.categoryIndex];
+      if (definition === undefined) break;
+      try {
+        const page = await client.getPage<Record<string, unknown>>(
+          state.nextLink === null
+            ? {
+                path: definition.path,
+                query: {
+                  $select: definition.select,
+                  $expand: `assignments($select=${definition.assignmentSelect})`,
+                  $top: 50,
+                },
+              }
+            : { nextLink: state.nextLink },
+        );
+        upsertCoverage(
+          state.coverage,
+          successfulSource(definition.id, page.requestId),
+        );
+        for (const raw of page.value) {
+          const policy = normalizePolicy(definition, raw);
+          if (
+            policy === null ||
+            !matchesPolicy(policy, "", state.criteria.platform)
+          ) {
+            continue;
+          }
+          if (!hasExpandedAssignments(raw)) {
+            upsertCoverage(state.coverage, {
+              source: `${definition.id}:expandedAssignments`,
+              status: "failed",
+              code: "missing_expanded_assignments",
+              requestIds: page.requestId === null ? [] : [page.requestId],
+            });
+            continue;
+          }
+          if (readExpandedAssignments(raw).length === 0) {
+            if (typeof raw["assignments@odata.nextLink"] === "string") {
+              upsertCoverage(state.coverage, {
+                source: `${definition.id}:expandedAssignments`,
+                status: "failed",
+                code: "truncated_expanded_assignments",
+                requestIds: page.requestId === null ? [] : [page.requestId],
+              });
+            } else {
+              state.pending.push(policy);
+            }
+          }
+        }
+        state.nextLink = page.nextLink;
+        if (page.nextLink === null) state.categoryIndex += 1;
+      } catch (error: unknown) {
+        if (error instanceof GraphRequestError && error.isAuthenticationError) {
+          throw error;
+        }
+        upsertCoverage(state.coverage, failedSource(definition.id, error));
+        if (error instanceof GraphBudgetError) {
+          stoppedByBudget = true;
+          break;
+        }
+        state.nextLink = null;
+        state.categoryIndex += 1;
+      }
+    }
+
+    const records = state.pending.splice(0, input.limit);
+    const hasMore =
+      state.pending.length > 0 ||
+      state.nextLink !== null ||
+      state.categoryIndex < categories.length ||
+      stoppedByBudget;
+    const nextCursor = hasMore
       ? this.dependencies.cursorStore.create(
-          "allDeviceAssignments",
+          "unassignedPolicies",
           partition,
           state,
         )
@@ -735,8 +925,8 @@ export class PolicyService {
       schemaVersion: 1,
       status: coverage.status === "complete" ? "ok" : "partial",
       tenantId,
-      assignments,
-      resultCount: assignments.length,
+      records,
+      resultCount: records.length,
       nextCursor,
       coverage,
       graphUsage: client.budget.snapshot(),
@@ -763,20 +953,22 @@ export class PolicyService {
       (input.platform !== undefined &&
         (input.platform.trim() || null) !== criteria.platform)
     ) {
-      throw new Error("The cursor does not match the supplied search filters.");
+      throw new CursorError(
+        "The cursor does not match the supplied search filters.",
+      );
     }
   }
 
-  private validateAllDeviceContinuation(
-    criteria: AllDeviceCriteria,
-    input: ListAllDeviceAssignmentsInput,
+  private validateTargetContinuation(
+    criteria: TargetAssignmentCriteria,
+    input: ListTargetAssignmentsInput,
   ): void {
     if (
       (input.category !== undefined && input.category !== criteria.category) ||
       (input.platform !== undefined &&
         (input.platform.trim() || null) !== criteria.platform)
     ) {
-      throw new Error("The cursor does not match the supplied filters.");
+      throw new CursorError("The cursor does not match the supplied filters.");
     }
   }
 

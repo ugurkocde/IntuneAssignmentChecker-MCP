@@ -19,6 +19,8 @@ The first delegated vertical slice is implemented:
 - `get_connection_status`.
 - `search_policies`.
 - `list_all_device_assignments` for direct All Devices policy and application targeting.
+- `list_all_user_assignments` for direct All Users policy and application targeting.
+- `list_unassigned_policies` for policies and applications with no assignments.
 - `get_policy_assignments`.
 - Strict Microsoft Graph `/beta` URL construction and continuation validation.
 - Bounded calls, pages, execution time, response bytes, retries, and result sizes.

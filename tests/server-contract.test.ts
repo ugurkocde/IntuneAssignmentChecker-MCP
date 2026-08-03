@@ -50,6 +50,8 @@ describe("MCP server contract", () => {
       "get_connection_status",
       "search_policies",
       "list_all_device_assignments",
+      "list_all_user_assignments",
+      "list_unassigned_policies",
       "get_policy_assignments",
     ]);
     expect(
@@ -59,6 +61,14 @@ describe("MCP server contract", () => {
       tools.tools.find((tool) => tool.name === "list_all_device_assignments")
         ?.description,
     ).toMatch(/apps assigned to All Devices/i);
+    expect(
+      tools.tools.find((tool) => tool.name === "list_all_user_assignments")
+        ?.description,
+    ).toMatch(/apps assigned to All Users/i);
+    expect(
+      tools.tools.find((tool) => tool.name === "list_unassigned_policies")
+        ?.description,
+    ).toMatch(/unassigned apps/i);
     expect(tools.tools.some((tool) => /graph request/i.test(tool.name))).toBe(
       false,
     );
@@ -134,6 +144,193 @@ describe("MCP server contract", () => {
           categoryId: "configurationPolicy",
         },
       ],
+    });
+  });
+
+  it("keeps tenant-wide records compact and returns an actionable cursor error", async () => {
+    const policyId = "11111111-1111-4111-8111-111111111111";
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () =>
+        Promise.resolve({
+          accessToken: "token",
+          tenantId: "tenant-a",
+          principalId: "principal-a",
+          accountUsername: "admin@example.com",
+          accountName: "Admin",
+          grantedScopes: CORE_GRAPH_SCOPES,
+          expiresOn: null,
+        }),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+      fetchImplementation: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              value: [
+                {
+                  id: policyId,
+                  displayName: "Contoso App",
+                  isAssigned: true,
+                  assignments: [
+                    {
+                      id: "assignment-1",
+                      intent: "required",
+                      target: {
+                        "@odata.type":
+                          "#microsoft.graph.allDevicesAssignmentTarget",
+                      },
+                    },
+                    {
+                      id: "assignment-2",
+                      intent: "available",
+                      target: {
+                        "@odata.type":
+                          "#microsoft.graph.allDevicesAssignmentTarget",
+                      },
+                    },
+                  ],
+                },
+                {
+                  id: "22222222-2222-4222-8222-222222222222",
+                  displayName: "Unassigned App",
+                  isAssigned: false,
+                  assignments: [],
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        ),
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const first = await client.callTool({
+      name: "list_all_device_assignments",
+      arguments: { category: "application", limit: 1 },
+    });
+    expect(first.structuredContent).toMatchObject({
+      assignments: [
+        {
+          policyId,
+          policyName: "Contoso App",
+          targetType: "AllDevices",
+          intent: "required",
+        },
+      ],
+      pageSummary: {
+        assignmentRecords: 1,
+        uniquePolicies: 1,
+        byIntent: [{ value: "required", count: 1 }],
+      },
+      graphUsage: { scope: "thisToolCallOnly" },
+      coverage: { continuationRequired: true },
+    });
+    expect(Object.keys(first.structuredContent ?? {}).sort()).toEqual(
+      [
+        "assignments",
+        "coverage",
+        "graphUsage",
+        "nextCursor",
+        "pageSummary",
+        "resultCount",
+        "schemaVersion",
+        "status",
+        "tenantId",
+      ].sort(),
+    );
+    const structured = first.structuredContent as {
+      readonly assignments: Array<Record<string, unknown>>;
+      readonly nextCursor: unknown;
+    };
+    const compactRecord = structured.assignments[0];
+    expect(compactRecord).not.toHaveProperty("tenantId");
+    expect(compactRecord).not.toHaveProperty("reasonChain");
+
+    const unassigned = await client.callTool({
+      name: "list_unassigned_policies",
+      arguments: { category: "application", limit: 50 },
+    });
+    expect(unassigned.structuredContent).toMatchObject({
+      records: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          displayName: "Unassigned App",
+          categoryId: "application",
+        },
+      ],
+      pageSummary: {
+        policies: 1,
+        byCategory: [{ value: "application", count: 1 }],
+      },
+      graphUsage: { scope: "thisToolCallOnly" },
+    });
+    expect(Object.keys(unassigned.structuredContent ?? {}).sort()).toEqual(
+      [
+        "coverage",
+        "graphUsage",
+        "nextCursor",
+        "pageSummary",
+        "records",
+        "resultCount",
+        "schemaVersion",
+        "status",
+        "tenantId",
+      ].sort(),
+    );
+    const compactPolicy = (
+      unassigned.structuredContent as {
+        readonly records: Array<Record<string, unknown>>;
+      }
+    ).records[0];
+    expect(compactPolicy).not.toHaveProperty("technology");
+    expect(compactPolicy).not.toHaveProperty("graphType");
+    expect(compactPolicy).not.toHaveProperty("isAssigned");
+
+    const cursor = structured.nextCursor;
+    expect(cursor).toBeTypeOf("string");
+    if (typeof cursor !== "string") throw new Error("Expected a cursor.");
+    const crossToolReplay = await client.callTool({
+      name: "list_all_user_assignments",
+      arguments: { category: "application", limit: 1, cursor },
+    });
+    expect(crossToolReplay.isError).toBe(true);
+    expect(crossToolReplay.structuredContent).toMatchObject({
+      status: "error",
+      code: "invalid_cursor",
+    });
+    const fresh = await client.callTool({
+      name: "list_all_device_assignments",
+      arguments: { category: "application", limit: 1 },
+    });
+    const freshCursor = (fresh.structuredContent as { nextCursor?: unknown })
+      .nextCursor;
+    expect(freshCursor).toBeTypeOf("string");
+    if (typeof freshCursor !== "string") {
+      throw new Error("Expected a fresh cursor.");
+    }
+    const drift = await client.callTool({
+      name: "list_all_device_assignments",
+      arguments: {
+        category: "configurationPolicy",
+        limit: 1,
+        cursor: freshCursor,
+      },
+    });
+    expect(drift.isError).toBe(true);
+    expect(drift.structuredContent).toMatchObject({
+      status: "error",
+      code: "invalid_cursor",
     });
   });
 });
