@@ -257,6 +257,172 @@ describe("PolicyService", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("does not trust a stale assigned flag when the visible collection is empty", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.pathname.endsWith(`/mobileApps/${policyId}`)) {
+        return Promise.resolve(
+          json({
+            id: policyId,
+            displayName: "Stale assignment flag",
+            isAssigned: true,
+          }),
+        );
+      }
+      if (url.pathname.endsWith(`/mobileApps/${policyId}/assignments`)) {
+        return Promise.resolve(json({ value: [] }));
+      }
+      throw new Error(`Unexpected Graph path: ${url.pathname}`);
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "application",
+      limit: 100,
+    });
+
+    expect(result.assignments).toEqual([]);
+    expect(result.policy.isAssigned).toBeNull();
+    expect(result.coverage.status).toBe("complete");
+  });
+
+  it("does not infer an assignment state when the collection request fails", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.pathname.endsWith(`/mobileApps/${policyId}`)) {
+        return Promise.resolve(
+          json({
+            id: policyId,
+            displayName: "Unavailable assignments",
+            isAssigned: true,
+          }),
+        );
+      }
+      if (url.pathname.endsWith(`/mobileApps/${policyId}/assignments`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: { code: "Forbidden", message: "Access denied." },
+            }),
+            { status: 403 },
+          ),
+        );
+      }
+      throw new Error(`Unexpected Graph path: ${url.pathname}`);
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "application",
+      limit: 100,
+    });
+
+    expect(result.assignments).toEqual([]);
+    expect(result.policy.isAssigned).toBeNull();
+    expect(result.coverage).toMatchObject({
+      status: "partial",
+      failedSources: 1,
+      failedCategories: 1,
+      totalCategories: 1,
+    });
+  });
+
+  it("preserves observed assignment state across cursor pages", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.pathname.endsWith(`/mobileApps/${policyId}`)) {
+        return Promise.resolve(
+          json({
+            id: policyId,
+            displayName: "Paginated assignments",
+            isAssigned: false,
+          }),
+        );
+      }
+      if (url.pathname.endsWith(`/mobileApps/${policyId}/assignments`)) {
+        if (url.searchParams.has("$skiptoken")) {
+          return Promise.resolve(json({ value: [] }));
+        }
+        return Promise.resolve(
+          json({
+            value: [
+              {
+                id: "assignment-1",
+                intent: "required",
+                target: {
+                  "@odata.type": "#microsoft.graph.allDevicesAssignmentTarget",
+                },
+              },
+            ],
+            "@odata.nextLink": `https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/${policyId}/assignments?$skiptoken=page2`,
+          }),
+        );
+      }
+      throw new Error(`Unexpected Graph path: ${url.pathname}`);
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const first = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "application",
+      limit: 1,
+    });
+    expect(first.assignments).toHaveLength(1);
+    expect(first.policy.isAssigned).toBe(true);
+    expect(first.nextCursor).toBeTypeOf("string");
+    expect(first.coverage).toMatchObject({
+      pendingCategories: 1,
+      totalCategories: 1,
+    });
+
+    const second = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "application",
+      limit: 1,
+      cursor: first.nextCursor ?? "",
+    });
+    expect(second.assignments).toHaveLength(0);
+    expect(second.policy.isAssigned).toBe(true);
+    expect(second.nextCursor).toBeNull();
+    expect(second.coverage).toMatchObject({
+      successfulCategories: 1,
+      totalCategories: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it("returns a resumable cursor when the assignment call budget is reached", async () => {
     const fetchMock = vi.fn<typeof fetch>((request) => {
       const requestUrl =
@@ -306,6 +472,7 @@ describe("PolicyService", () => {
     });
     expect(first.status).toBe("partial");
     expect(first.assignments).toEqual([]);
+    expect(first.policy.isAssigned).toBeNull();
     expect(first.nextCursor).toBeTypeOf("string");
 
     const second = await service.getPolicyAssignments("token", authorization, {
@@ -316,6 +483,7 @@ describe("PolicyService", () => {
     });
     expect(second.status).toBe("ok");
     expect(second.nextCursor).toBeNull();
+    expect(second.policy.isAssigned).toBe(true);
     expect(second.assignments[0]).toMatchObject({
       assignmentId: "assignment-1",
       targetType: "AllDevices",

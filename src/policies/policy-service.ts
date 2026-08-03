@@ -82,6 +82,7 @@ interface AssignmentCursorState {
   readonly policyId: string;
   readonly category: PolicyCategory;
   readonly policy: PolicySummary;
+  assignmentObserved: boolean;
   nextLink: string | null;
   collectionComplete: boolean;
   pending: Record<string, unknown>[];
@@ -196,6 +197,7 @@ function makeCoverage(
   categoryProgress?: {
     readonly expected: readonly PolicyCategory[];
     readonly completed: readonly PolicyCategory[];
+    readonly failed?: readonly PolicyCategory[];
   },
   continuationRequired = false,
 ): Coverage {
@@ -209,9 +211,10 @@ function makeCoverage(
   const categoryFailures = categorySources.filter((source) =>
     failures.includes(source),
   );
-  const failedCategoryIds = new Set(
-    categoryFailures.map((source) => source.source as PolicyCategory),
-  );
+  const failedCategoryIds = new Set([
+    ...categoryFailures.map((source) => source.source as PolicyCategory),
+    ...(categoryProgress?.failed ?? []),
+  ]);
   const expectedCategories =
     categoryProgress?.expected ??
     categorySources.map((source) => source.source as PolicyCategory);
@@ -470,6 +473,7 @@ export class PolicyService {
         policyId: input.policyId,
         category: input.category,
         policy,
+        assignmentObserved: false,
         nextLink: null,
         collectionComplete: false,
         pending: [],
@@ -511,6 +515,15 @@ export class PolicyService {
       }
     }
 
+    if (state.pending.length > 0) state.assignmentObserved = true;
+    // A visible assignment proves "assigned". An empty delegated collection
+    // cannot prove tenant-wide absence because Intune RBAC may hide records.
+    const observedIsAssigned = state.assignmentObserved ? true : null;
+    const reconciledPolicy = {
+      ...state.policy,
+      isAssigned: observedIsAssigned,
+    };
+
     const rawAssignments = state.pending.splice(0, input.limit);
     const lookups = await this.resolveAssignmentLookups(
       client,
@@ -520,7 +533,7 @@ export class PolicyService {
     const assignments = rawAssignments.map((assignment) =>
       normalizeAssignmentRecord({
         tenantId,
-        policy: state.policy,
+        policy: reconciledPolicy,
         assignment,
         lookups,
       }),
@@ -534,12 +547,28 @@ export class PolicyService {
           state,
         )
       : null;
-    const coverage = makeCoverage(state.coverage, undefined, hasMore);
+    const assignmentsFailed = state.coverage.some(
+      (source) =>
+        source.source === "assignments" &&
+        source.status !== "possibly_rbac_filtered",
+    );
+    const coverage = makeCoverage(
+      state.coverage,
+      {
+        expected: [input.category],
+        completed:
+          state.collectionComplete && !assignmentsFailed
+            ? [input.category]
+            : [],
+        failed: assignmentsFailed ? [input.category] : [],
+      },
+      hasMore,
+    );
     return {
       schemaVersion: 1,
       status: coverage.status === "complete" ? "ok" : "partial",
       tenantId,
-      policy: state.policy,
+      policy: reconciledPolicy,
       assignments,
       resultCount: assignments.length,
       nextCursor,

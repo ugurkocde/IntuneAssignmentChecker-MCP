@@ -74,6 +74,11 @@ function describeCoverage(coverage: {
     details.push(
       "The result is paginated; follow the returned cursor before treating it as complete.",
     );
+    if ((coverage.failedSources ?? 0) === 0) {
+      details.push(
+        "No source failures were recorded for this page; additional records remain.",
+      );
+    }
   }
   if ((coverage.failedSources ?? 0) > 0) {
     details.push(`${coverage.failedSources} source(s) failed.`);
@@ -107,9 +112,33 @@ function formatPolicyRecords(records: readonly PolicySummary[]): string {
     `Returned page records (${records.length}, complete for this page):`,
     ...records.map(
       (record, index) =>
-        `${index + 1}. ${quoteUntrusted(record.displayName)} [policyId: ${quoteUntrusted(record.id)}; category: ${record.categoryId}; platform: ${quoteOptional(record.platform)}]`,
+        `${index + 1}. ${quoteUntrusted(record.displayName)} [policyId: ${quoteUntrusted(record.id)}; category: ${record.categoryId}; platform: ${quoteOptional(record.platform)}; graphReportedIsAssigned: ${record.isAssigned === null ? "unknown" : String(record.isAssigned)} (unverified; use get_policy_assignments)]`,
     ),
   ].join("\n");
+}
+
+function describePolicySelection(
+  records: readonly PolicySummary[],
+  hasMore: boolean,
+): string {
+  const nameCounts = new Map<string, number>();
+  for (const record of records) {
+    const key = record.displayName.normalize("NFC").trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const duplicateGroups = [...nameCounts.values()].filter((count) => count > 1);
+  const duplicateRecords = duplicateGroups.reduce(
+    (total, count) => total + count,
+    0,
+  );
+  const duplicateNotice =
+    duplicateGroups.length === 0
+      ? ""
+      : ` This page contains ${duplicateRecords} records across ${duplicateGroups.length} duplicate-name group${duplicateGroups.length === 1 ? "" : "s"}.`;
+  const paginationNotice = hasMore
+    ? " Additional same-named records may appear on later pages; follow the cursor before disambiguating."
+    : "";
+  return `Policy display names are not unique identifiers.${duplicateNotice}${paginationNotice} If multiple records match, do not silently choose one; analyze every matching record or ask the user to disambiguate using policyId and category.`;
 }
 
 function formatFilter(assignment: AssignmentRecord): string {
@@ -399,7 +428,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "Search Intune policies",
       description:
-        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. Every record returns an id and categoryId; pass those values as policyId and category to get_policy_assignments. Results can be RBAC-filtered for the signed-in administrator.",
+        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. Every record returns an id and categoryId; pass those values as policyId and category to get_policy_assignments. Display names are not unique: never silently choose one record when multiple results match. Search isAssigned values are Graph-reported hints; get_policy_assignments reconciles them against the assignment collection. Results can be RBAC-filtered for the signed-in administrator.",
       inputSchema: z.object({
         query: z.string().max(200).optional(),
         category: PolicyCategorySchema.optional(),
@@ -427,7 +456,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
           },
         );
         return toolResult(
-          `Found ${result.records.length} matching record${result.records.length === 1 ? "" : "s"} in this page. Use policyId and category together with get_policy_assignments.\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+          `Found ${result.records.length} matching record${result.records.length === 1 ? "" : "s"} in this page. Use policyId and category together with get_policy_assignments.\n${describePolicySelection(result.records, result.nextCursor !== null)}\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
           result as unknown as Record<string, unknown>,
         );
       } catch (error: unknown) {

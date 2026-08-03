@@ -26,6 +26,7 @@ The first delegated vertical slice is implemented:
 - Bounded calls, pages, execution time, response bytes, retries, and result sizes.
 - Opaque, one-time, tenant-bound MCP cursors; raw Graph `@odata.nextLink` values never enter model context.
 - Complete page records and opaque continuation cursors in both model-visible text and typed `structuredContent` for client compatibility.
+- Assignment collections reconcile Graph's sometimes-stale `isAssigned` flag; duplicate policy names require stable ID-based disambiguation.
 - Explicit partial-coverage and delegated-RBAC uncertainty reporting.
 
 The one production app registration has been created, its public-client ID is

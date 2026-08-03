@@ -113,7 +113,12 @@ describe("MCP server contract", () => {
                 },
                 ...[2, 3, 4, 5, 6].map((number) => ({
                   id: `00000000-0000-4000-8000-00000000000${number}`,
-                  name: `Policy ${number}`,
+                  name:
+                    number <= 3
+                      ? "Duplicate policy A"
+                      : number <= 5
+                        ? "Duplicate policy B"
+                        : `Policy ${number}`,
                   platforms: "windows10",
                 })),
               ],
@@ -141,6 +146,15 @@ describe("MCP server contract", () => {
     if (modelText?.type === "text") {
       expect(modelText.text).toContain(`policyId: “${policyId}”`);
       expect(modelText.text).toContain("category: configurationPolicy");
+      expect(modelText.text).toContain(
+        "Policy display names are not unique identifiers.",
+      );
+      expect(modelText.text).toContain(
+        "4 records across 2 duplicate-name groups.",
+      );
+      expect(modelText.text).toContain(
+        "graphReportedIsAssigned: unknown (unverified",
+      );
       expect(modelText.text.match(/^\d+\. /gm)).toHaveLength(6);
       expect(modelText.text).not.toMatch(/^7\. Fake record/gm);
     }
@@ -159,6 +173,20 @@ describe("MCP server contract", () => {
       categoryId: "configurationPolicy",
     });
 
+    const paginated = await client.callTool({
+      name: "search_policies",
+      arguments: { category: "configurationPolicy", limit: 1 },
+    });
+    const paginatedModelText = paginated.content.find(
+      (item) => item.type === "text",
+    );
+    expect(paginatedModelText).toMatchObject({ type: "text" });
+    if (paginatedModelText?.type === "text") {
+      expect(paginatedModelText.text).toContain(
+        "Additional same-named records may appear on later pages",
+      );
+    }
+
     const empty = await client.callTool({
       name: "search_policies",
       arguments: {
@@ -176,6 +204,7 @@ describe("MCP server contract", () => {
     expect(emptyModelText).toMatchObject({ type: "text" });
     if (emptyModelText?.type === "text") {
       expect(emptyModelText.text).toContain("Returned page records: none.");
+      expect(emptyModelText.text).not.toContain("This page contains");
     }
   });
 
@@ -356,6 +385,9 @@ describe("MCP server contract", () => {
       expect(firstModelText.text).toContain("single-use nextCursor");
       expect(firstModelText.text).toContain(cursor);
       expect(firstModelText.text).toContain("assignment-1");
+      expect(firstModelText.text).toContain(
+        "No source failures were recorded for this page",
+      );
     }
     const crossToolReplay = await client.callTool({
       name: "list_all_user_assignments",
@@ -448,7 +480,9 @@ describe("MCP server contract", () => {
               JSON.stringify({
                 id: policyId,
                 displayName: "Contoso App",
-                isAssigned: true,
+                // Graph /beta can report false here even while the assignments
+                // collection contains active records. The collection wins.
+                isAssigned: false,
               }),
               { status: 200 },
             ),
@@ -516,6 +550,13 @@ describe("MCP server contract", () => {
     expect(result.structuredContent).toMatchObject({
       resultCount: 2,
       nextCursor: null,
+      policy: { isAssigned: true },
+      coverage: {
+        successfulCategories: 1,
+        failedCategories: 0,
+        pendingCategories: 0,
+        totalCategories: 1,
+      },
       assignments: [
         { assignmentId: "assignment-1", targetType: "AllDevices" },
         { assignmentId: "assignment-2", targetType: "AllUsers" },
