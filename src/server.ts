@@ -9,6 +9,7 @@ import {
   AuthConfigurationError,
   AuthRequiredError,
   MultipleAccountsError,
+  SignInPendingError,
 } from "./auth/errors.js";
 import { type AppConfig, GUID_PATTERN } from "./config.js";
 import { CursorError, CursorStore } from "./cursors/cursor-store.js";
@@ -296,7 +297,7 @@ function authRequiredResult(error: AuthRequiredError | AuthConfigurationError) {
   return toolResult(
     notConfigured
       ? "The local MCP is not configured yet. Set IAC_MCP_CLIENT_ID to the application ID of the single Intune Assignment Checker MCP registration."
-      : "Microsoft sign-in is required. A browser can open automatically on the next tool call, or run `npx -y intune-assignment-checker-mcp@latest login` first.",
+      : `Microsoft sign-in is required. ${error.message}`,
     {
       status: notConfigured ? "not_configured" : "auth_required",
       message: error.message,
@@ -309,6 +310,17 @@ function authRequiredResult(error: AuthRequiredError | AuthConfigurationError) {
 
 function errorResult(error: unknown) {
   const correlationId = randomUUID();
+  if (error instanceof SignInPendingError) {
+    return toolResult(
+      `${error.message} Ask the user to complete the browser sign-in, then retry the same tool call.`,
+      {
+        status: "sign_in_pending",
+        message: error.message,
+        retryAfterSignIn: true,
+        loginCommand: "npx -y intune-assignment-checker-mcp@latest login",
+      },
+    );
+  }
   if (
     error instanceof AuthRequiredError ||
     error instanceof AuthConfigurationError

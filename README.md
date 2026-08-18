@@ -131,9 +131,11 @@ appropriate VS Code `mcp.json` file:
 ### First use
 
 Ask the client an Intune assignment question. The first functional tool call
-opens Microsoft sign-in in the browser. After delegated consent, the MCP stores
-the token cache under the current OS user's protection and reuses it on later
-launches. Sign in or revoke the local cache explicitly with:
+opens Microsoft sign-in in the browser and returns immediately with a
+`sign_in_pending` status. Complete sign-in in the browser, then ask the client
+to retry the same tool call. After delegated consent, the MCP stores the token
+cache under the current OS user's protection and reuses it on later launches.
+Sign in or revoke the local cache explicitly with:
 
 ```bash
 npx -y intune-assignment-checker-mcp@latest login

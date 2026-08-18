@@ -3,6 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { AuthManager } from "../src/auth/auth-manager.js";
+import { SignInPendingError } from "../src/auth/errors.js";
 import { CORE_GRAPH_SCOPES } from "../src/config.js";
 import { loadConfig } from "../src/config.js";
 import { createMcpServer } from "../src/server.js";
@@ -81,6 +82,46 @@ describe("MCP server contract", () => {
       status: "not_authenticated",
       cacheProtected: false,
     });
+  });
+
+  it("returns a non-error sign-in pending result for functional tools", async () => {
+    const message =
+      "Microsoft sign-in opened in your browser. Complete it there, then retry the tool call.";
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () => Promise.reject(new SignInPendingError(message)),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "search_policies",
+      arguments: {},
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "sign_in_pending",
+      message,
+      retryAfterSignIn: true,
+      loginCommand: "npx -y intune-assignment-checker-mcp@latest login",
+    });
+    const modelText = result.content.find((item) => item.type === "text");
+    expect(modelText).toMatchObject({ type: "text" });
+    if (modelText?.type === "text") {
+      expect(modelText.text).toContain(message);
+    }
   });
 
   it("puts policy identifiers in model-visible search text", async () => {

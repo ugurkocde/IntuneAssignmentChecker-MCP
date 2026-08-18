@@ -18,6 +18,7 @@ import {
   AuthConfigurationError,
   AuthRequiredError,
   MultipleAccountsError,
+  SignInPendingError,
 } from "./errors.js";
 
 export type CacheBackend =
@@ -29,6 +30,7 @@ export type CacheBackend =
 export type ConnectionState =
   | "not_configured"
   | "not_authenticated"
+  | "sign_in_pending"
   | "connected"
   | "reauthorization_required"
   | "multiple_accounts"
@@ -130,9 +132,19 @@ function withTimeout<T>(
   });
 }
 
+function summarizeInteractiveFailure(failure: string): string {
+  const codePoints = Array.from(failure);
+  const summary =
+    codePoints.length <= 300
+      ? failure
+      : `${codePoints.slice(0, 300).join("")}...`;
+  return /[.!?]$/u.test(summary) ? summary : `${summary}.`;
+}
+
 export class AuthManager {
   private initialized: Promise<InitializedAuth> | null = null;
   private interactive: Promise<AuthenticationResult> | null = null;
+  private interactiveFailure: string | null = null;
 
   constructor(private readonly config: AppConfig) {}
 
@@ -146,6 +158,13 @@ export class AuthManager {
 
     try {
       const initialized = await this.initialize();
+      if (this.interactive !== null) {
+        return this.baseStatus(
+          "sign_in_pending",
+          "Microsoft sign-in is in progress. Complete it in the browser, then retry the tool call.",
+          initialized,
+        );
+      }
       const account = await this.selectAccount(initialized.application);
       if (account === null) {
         return this.baseStatus(
@@ -220,7 +239,24 @@ export class AuthManager {
       );
     }
 
-    return this.toAccessContext(await this.login("browser"));
+    const alreadyInProgress = this.interactive !== null;
+    const previousFailure = alreadyInProgress ? null : this.interactiveFailure;
+    if (!alreadyInProgress) this.interactiveFailure = null;
+    void this.startInteractiveSignIn(initialized.application);
+
+    if (alreadyInProgress) {
+      throw new SignInPendingError(
+        "Microsoft sign-in is already in progress. Complete it in the browser, then retry the tool call.",
+      );
+    }
+    if (previousFailure !== null) {
+      throw new SignInPendingError(
+        `Microsoft sign-in opened in your browser. The previous attempt failed: ${summarizeInteractiveFailure(previousFailure)} Complete sign-in in the browser, then retry the tool call.`,
+      );
+    }
+    throw new SignInPendingError(
+      "Microsoft sign-in opened in your browser. Complete it there, then retry the tool call.",
+    );
   }
 
   async login(
@@ -240,9 +276,16 @@ export class AuthManager {
       return result;
     }
 
-    let signIn = this.interactive;
-    if (signIn === null) {
-      signIn = initialized.application.acquireTokenInteractive({
+    return await this.startInteractiveSignIn(initialized.application);
+  }
+
+  private startInteractiveSignIn(
+    application: PublicClientApplication,
+  ): Promise<AuthenticationResult> {
+    if (this.interactive !== null) return this.interactive;
+
+    const acquisition = Promise.resolve().then(() =>
+      application.acquireTokenInteractive({
         scopes: [...CORE_GRAPH_SCOPES],
         prompt: "select_account",
         openBrowser: async (url) => {
@@ -252,24 +295,29 @@ export class AuthManager {
           "<h1>Intune Assignment Checker connected</h1><p>You can close this window and return to your AI client.</p>",
         errorTemplate:
           "<h1>Intune Assignment Checker could not connect</h1><p>Close this window and retry sign-in from your terminal.</p>",
-      });
-      this.interactive = signIn;
-      void signIn
-        .finally(() => {
-          if (this.interactive === signIn) this.interactive = null;
-        })
-        .catch(() => undefined);
-    }
-    try {
-      return await withTimeout(
-        signIn,
-        this.config.interactiveTimeoutMs,
-        "Interactive sign-in timed out. Retry sign-in to open a fresh browser callback.",
-      );
-    } catch (error: unknown) {
-      if (this.interactive === signIn) this.interactive = null;
-      throw error;
-    }
+      }),
+    );
+    const signIn = withTimeout(
+      acquisition,
+      this.config.interactiveTimeoutMs,
+      "Interactive sign-in timed out. Retry sign-in to open a fresh browser callback.",
+    );
+    this.interactive = signIn;
+    void signIn
+      .then(
+        () => {
+          if (this.interactive !== signIn) return;
+          this.interactive = null;
+          this.interactiveFailure = null;
+        },
+        (error: unknown) => {
+          if (this.interactive !== signIn) return;
+          this.interactive = null;
+          this.interactiveFailure = redactSensitiveText(error);
+        },
+      )
+      .catch(() => undefined);
+    return signIn;
   }
 
   async logout(): Promise<number> {

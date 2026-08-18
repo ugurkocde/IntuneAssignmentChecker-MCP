@@ -1,3 +1,12 @@
+export class SignInPendingError extends Error {
+  readonly code = "sign_in_pending";
+
+  constructor(message = "Microsoft sign-in is pending.") {
+    super(message);
+    this.name = "SignInPendingError";
+  }
+}
+
 export class AuthRequiredError extends Error {
   readonly code = "auth_required";
 
