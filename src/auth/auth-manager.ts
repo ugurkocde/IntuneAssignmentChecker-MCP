@@ -17,6 +17,7 @@ import { redactSensitiveText } from "../security/sanitize.js";
 import {
   AuthConfigurationError,
   AuthRequiredError,
+  ConsentRequiredError,
   MultipleAccountsError,
   SignInPendingError,
 } from "./errors.js";
@@ -71,6 +72,13 @@ interface InitializedAuth {
   readonly cacheProtected: boolean;
   readonly cacheWarning: string | null;
 }
+
+type InteractiveFailure =
+  | { readonly kind: "consent_required"; readonly message: string }
+  | { readonly kind: "other"; readonly message: string };
+
+const DEVICE_CODE_MESSAGE_TIMEOUT_MS = 10_000;
+const DEVICE_CODE_FLOW_TIMEOUT_MS = 15 * 60 * 1_000;
 
 function getCacheDirectory(): string {
   if (platform() === "win32") {
@@ -141,10 +149,36 @@ function summarizeInteractiveFailure(failure: string): string {
   return /[.!?]$/u.test(summary) ? summary : `${summary}.`;
 }
 
+function stringProperty(value: unknown, property: string): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  const candidate = (value as Record<string, unknown>)[property];
+  return typeof candidate === "string" ? candidate : null;
+}
+
+function recordedInteractiveFailure(error: unknown): InteractiveFailure {
+  const message = redactSensitiveText(error);
+  const errorCode = stringProperty(error, "errorCode")?.toLowerCase();
+  const subError = stringProperty(error, "subError")?.toLowerCase();
+  const consentRequired =
+    errorCode === "consent_required" ||
+    subError === "consent_required" ||
+    /AADSTS(?:65001|90094)/iu.test(message);
+  return {
+    kind: consentRequired ? "consent_required" : "other",
+    message,
+  };
+}
+
 export class AuthManager {
   private initialized: Promise<InitializedAuth> | null = null;
   private interactive: Promise<AuthenticationResult> | null = null;
-  private interactiveFailure: string | null = null;
+  private interactiveMethod: LoginMethod | null = null;
+  private interactiveFailure: InteractiveFailure | null = null;
+  private deviceCodeMessage: DeviceCodeMessage | null = null;
+  private deviceCodeMessageReady: Promise<DeviceCodeMessage> | null = null;
+  private resolveDeviceCodeMessage:
+    | ((message: DeviceCodeMessage) => void)
+    | null = null;
 
   constructor(private readonly config: AppConfig) {}
 
@@ -159,11 +193,11 @@ export class AuthManager {
     try {
       const initialized = await this.initialize();
       if (this.interactive !== null) {
-        return this.baseStatus(
-          "sign_in_pending",
-          "Microsoft sign-in is in progress. Complete it in the browser, then retry the tool call.",
-          initialized,
-        );
+        const message =
+          this.interactiveMethod === "deviceCode"
+            ? this.deviceCodePendingMessage(this.deviceCodeMessage)
+            : "Microsoft sign-in is in progress. Complete it in the browser, then retry the tool call.";
+        return this.baseStatus("sign_in_pending", message, initialized);
       }
       const account = await this.selectAccount(initialized.application);
       if (account === null) {
@@ -221,6 +255,8 @@ export class AuthManager {
           account,
           scopes: [...CORE_GRAPH_SCOPES],
         });
+        // A valid delegated token proves consent; drop stale failure memory.
+        this.interactiveFailure = null;
         return this.toAccessContext(result);
       } catch (error: unknown) {
         if (!(error instanceof InteractionRequiredAuthError)) throw error;
@@ -228,30 +264,49 @@ export class AuthManager {
     }
 
     if (!(options?.allowInteractive ?? this.config.autoSignIn)) {
+      if (!canOpenInteractiveBrowser()) {
+        throw new AuthRequiredError(
+          "No desktop browser is available. Run 'npx -y intune-assignment-checker-mcp@latest login --device-code'.",
+        );
+      }
       throw new AuthRequiredError(
         "Run 'npx -y intune-assignment-checker-mcp@latest login' or enable IAC_MCP_AUTO_SIGN_IN.",
-      );
-    }
-
-    if (!canOpenInteractiveBrowser()) {
-      throw new AuthRequiredError(
-        "No desktop browser is available. Run 'npx -y intune-assignment-checker-mcp@latest login --device-code'.",
       );
     }
 
     const alreadyInProgress = this.interactive !== null;
     const previousFailure = alreadyInProgress ? null : this.interactiveFailure;
     if (!alreadyInProgress) this.interactiveFailure = null;
-    void this.startInteractiveSignIn(initialized.application);
+    if (previousFailure?.kind === "consent_required") {
+      throw this.consentRequiredError();
+    }
+    const method =
+      this.interactiveMethod ??
+      (canOpenInteractiveBrowser() ? "browser" : "deviceCode");
+    const signIn =
+      method === "browser"
+        ? this.startInteractiveSignIn(initialized.application)
+        : this.startDeviceCodeSignIn(initialized.application);
+
+    if (method === "deviceCode") {
+      const deviceCode = await this.waitForDeviceCodeMessage(signIn);
+      throw new SignInPendingError(
+        this.deviceCodePendingMessage(
+          deviceCode,
+          previousFailure?.kind === "other" ? previousFailure.message : null,
+        ),
+        deviceCode,
+      );
+    }
 
     if (alreadyInProgress) {
       throw new SignInPendingError(
         "Microsoft sign-in is already in progress. Complete it in the browser, then retry the tool call.",
       );
     }
-    if (previousFailure !== null) {
+    if (previousFailure?.kind === "other") {
       throw new SignInPendingError(
-        `Microsoft sign-in opened in your browser. The previous attempt failed: ${summarizeInteractiveFailure(previousFailure)} Complete sign-in in the browser, then retry the tool call.`,
+        `Microsoft sign-in opened in your browser. The previous attempt failed: ${summarizeInteractiveFailure(previousFailure.message)} Complete sign-in in the browser, then retry the tool call.`,
       );
     }
     throw new SignInPendingError(
@@ -267,13 +322,10 @@ export class AuthManager {
     const initialized = await this.initialize();
 
     if (method === "deviceCode") {
-      const result = await initialized.application.acquireTokenByDeviceCode({
-        scopes: [...CORE_GRAPH_SCOPES],
-        deviceCodeCallback: (response) => onDeviceCode?.(response),
-      });
-      if (result === null)
-        throw new AuthRequiredError("Device-code sign-in failed.");
-      return result;
+      return await this.startDeviceCodeSignIn(
+        initialized.application,
+        onDeviceCode,
+      );
     }
 
     return await this.startInteractiveSignIn(initialized.application);
@@ -302,22 +354,128 @@ export class AuthManager {
       this.config.interactiveTimeoutMs,
       "Interactive sign-in timed out. Retry sign-in to open a fresh browser callback.",
     );
+    return this.trackSignIn(signIn, "browser");
+  }
+
+  private startDeviceCodeSignIn(
+    application: PublicClientApplication,
+    onDeviceCode?: (response: DeviceCodeMessage) => void,
+  ): Promise<AuthenticationResult> {
+    if (this.interactive !== null) return this.interactive;
+
+    this.deviceCodeMessage = null;
+    const messageReady = new Promise<DeviceCodeMessage>((resolve) => {
+      this.resolveDeviceCodeMessage = resolve;
+    });
+    this.deviceCodeMessageReady = messageReady;
+    const acquisition = Promise.resolve().then(async () => {
+      const result = await application.acquireTokenByDeviceCode({
+        scopes: [...CORE_GRAPH_SCOPES],
+        deviceCodeCallback: (response) => {
+          if (this.deviceCodeMessageReady !== messageReady) return;
+          const message = { message: response.message };
+          this.deviceCodeMessage = message;
+          this.resolveDeviceCodeMessage?.(message);
+          onDeviceCode?.(message);
+        },
+      });
+      if (result === null) {
+        throw new AuthRequiredError("Device-code sign-in failed.");
+      }
+      return result;
+    });
+    const signIn = withTimeout(
+      acquisition,
+      DEVICE_CODE_FLOW_TIMEOUT_MS,
+      "Device-code sign-in timed out. Start a fresh sign-in attempt.",
+    );
+    return this.trackSignIn(signIn, "deviceCode");
+  }
+
+  private trackSignIn(
+    signIn: Promise<AuthenticationResult>,
+    method: LoginMethod,
+  ): Promise<AuthenticationResult> {
     this.interactive = signIn;
+    this.interactiveMethod = method;
     void signIn
       .then(
         () => {
           if (this.interactive !== signIn) return;
           this.interactive = null;
+          this.interactiveMethod = null;
           this.interactiveFailure = null;
+          this.clearDeviceCodeState();
         },
         (error: unknown) => {
           if (this.interactive !== signIn) return;
           this.interactive = null;
-          this.interactiveFailure = redactSensitiveText(error);
+          this.interactiveMethod = null;
+          this.interactiveFailure = recordedInteractiveFailure(error);
+          this.clearDeviceCodeState();
         },
       )
       .catch(() => undefined);
     return signIn;
+  }
+
+  private clearDeviceCodeState(): void {
+    this.deviceCodeMessage = null;
+    this.deviceCodeMessageReady = null;
+    this.resolveDeviceCodeMessage = null;
+  }
+
+  private async waitForDeviceCodeMessage(
+    signIn: Promise<AuthenticationResult>,
+  ): Promise<DeviceCodeMessage | null> {
+    if (this.deviceCodeMessage !== null) return this.deviceCodeMessage;
+    if (this.deviceCodeMessageReady === null) return null;
+
+    try {
+      return await withTimeout(
+        Promise.race([
+          this.deviceCodeMessageReady,
+          signIn.then(
+            () => null,
+            () => null,
+          ),
+        ]),
+        DEVICE_CODE_MESSAGE_TIMEOUT_MS,
+        "Device-code instructions were not available in time.",
+      );
+    } catch {
+      return this.deviceCodeMessage;
+    }
+  }
+
+  private deviceCodePendingMessage(
+    deviceCode: DeviceCodeMessage | null,
+    previousFailure: string | null = null,
+  ): string {
+    const failureMessage =
+      previousFailure === null
+        ? ""
+        : ` The previous attempt failed: ${summarizeInteractiveFailure(previousFailure)}`;
+    return deviceCode === null
+      ? `Microsoft device-code sign-in is in progress.${failureMessage} Retry the tool call to receive the sign-in instructions.`
+      : `Sign in with a device code: ${deviceCode.message}${failureMessage} Then retry the tool call.`;
+  }
+
+  private consentRequiredError(): ConsentRequiredError {
+    if (this.config.clientId === null) throw new AuthConfigurationError();
+    const usesPlaceholder = !GUID_PATTERN.test(this.config.tenantId);
+    const tenant = usesPlaceholder ? "{your-tenant-id}" : this.config.tenantId;
+    const adminConsentUrl = `https://login.microsoftonline.com/${tenant}/adminconsent?client_id=${this.config.clientId}`;
+    const scopeNames = CORE_GRAPH_SCOPES.map(
+      (scope) => scope.split("/").at(-1) ?? scope,
+    ).join(", ");
+    const placeholderInstruction = usesPlaceholder
+      ? " The administrator must replace {your-tenant-id} with the tenant ID."
+      : "";
+    return new ConsentRequiredError(
+      `An administrator must grant tenant-wide consent. This app requests only three read-only delegated Microsoft Graph scopes: ${scopeNames}. A Global Administrator, or an administrator with permission to grant tenant-wide consent, can open this admin consent URL: ${adminConsentUrl}.${placeholderInstruction}`,
+      adminConsentUrl,
+    );
   }
 
   async logout(): Promise<number> {

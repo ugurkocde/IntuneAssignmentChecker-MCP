@@ -3,7 +3,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { AuthManager } from "../src/auth/auth-manager.js";
-import { SignInPendingError } from "../src/auth/errors.js";
+import {
+  ConsentRequiredError,
+  SignInPendingError,
+} from "../src/auth/errors.js";
 import { CORE_GRAPH_SCOPES } from "../src/config.js";
 import { loadConfig } from "../src/config.js";
 import { createMcpServer } from "../src/server.js";
@@ -121,6 +124,86 @@ describe("MCP server contract", () => {
     expect(modelText).toMatchObject({ type: "text" });
     if (modelText?.type === "text") {
       expect(modelText.text).toContain(message);
+    }
+  });
+
+  it("includes device-code instructions in a sign-in pending result", async () => {
+    const deviceCodeMessage =
+      "Open https://microsoft.com/devicelogin and enter code ABCD-EFGH.";
+    const message = `Sign in with a device code: ${deviceCodeMessage} Then retry the tool call.`;
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () =>
+        Promise.reject(
+          new SignInPendingError(message, { message: deviceCodeMessage }),
+        ),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "search_policies",
+      arguments: {},
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "sign_in_pending",
+      deviceCode: { message: deviceCodeMessage },
+    });
+  });
+
+  it("returns non-error administrator consent guidance", async () => {
+    const adminConsentUrl =
+      "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/adminconsent?client_id=22222222-2222-4222-8222-222222222222";
+    const message = "An administrator must grant tenant-wide consent.";
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () =>
+        Promise.reject(new ConsentRequiredError(message, adminConsentUrl)),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "search_policies",
+      arguments: {},
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "consent_required",
+      message,
+      adminConsentUrl,
+      requestedScopes: CORE_GRAPH_SCOPES,
+    });
+    const modelText = result.content.find((item) => item.type === "text");
+    expect(modelText).toMatchObject({ type: "text" });
+    if (modelText?.type === "text") {
+      expect(modelText.text).toMatch(/forward it to their administrator/i);
+      expect(modelText.text).toMatch(/retry.*after consent is granted/i);
     }
   });
 

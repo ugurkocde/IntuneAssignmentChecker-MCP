@@ -1,9 +1,24 @@
 export class SignInPendingError extends Error {
   readonly code = "sign_in_pending";
 
-  constructor(message = "Microsoft sign-in is pending.") {
+  constructor(
+    message = "Microsoft sign-in is pending.",
+    readonly deviceCode: { readonly message: string } | null = null,
+  ) {
     super(message);
     this.name = "SignInPendingError";
+  }
+}
+
+export class ConsentRequiredError extends Error {
+  readonly code = "consent_required";
+
+  constructor(
+    message: string,
+    readonly adminConsentUrl: string,
+  ) {
+    super(message);
+    this.name = "ConsentRequiredError";
   }
 }
 

@@ -135,6 +135,8 @@ opens Microsoft sign-in in the browser and returns immediately with a
 `sign_in_pending` status. Complete sign-in in the browser, then ask the client
 to retry the same tool call. After delegated consent, the MCP stores the token
 cache under the current OS user's protection and reuses it on later launches.
+If tenant-wide consent is required, the tool returns guidance and an admin
+consent URL that the user can forward to an administrator.
 Sign in or revoke the local cache explicitly with:
 
 ```bash
@@ -183,6 +185,9 @@ For a headless session:
 ```bash
 node dist/index.js login --device-code
 ```
+
+When no browser is available, the first functional tool call starts device-code
+sign-in automatically and returns the code in the tool result.
 
 Set `IAC_MCP_AUTO_SIGN_IN=false` if model-triggered tool calls must return `auth_required` instead of opening a browser.
 

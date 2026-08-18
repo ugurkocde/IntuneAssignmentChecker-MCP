@@ -8,10 +8,11 @@ import { AuthManager } from "./auth/auth-manager.js";
 import {
   AuthConfigurationError,
   AuthRequiredError,
+  ConsentRequiredError,
   MultipleAccountsError,
   SignInPendingError,
 } from "./auth/errors.js";
-import { type AppConfig, GUID_PATTERN } from "./config.js";
+import { type AppConfig, CORE_GRAPH_SCOPES, GUID_PATTERN } from "./config.js";
 import { CursorError, CursorStore } from "./cursors/cursor-store.js";
 import { GraphRequestError } from "./graph/errors.js";
 import {
@@ -310,14 +311,28 @@ function authRequiredResult(error: AuthRequiredError | AuthConfigurationError) {
 
 function errorResult(error: unknown) {
   const correlationId = randomUUID();
+  if (error instanceof ConsentRequiredError) {
+    return toolResult(
+      `${error.message} Relay this guidance to the user so they can forward it to their administrator, then retry the tool call after consent is granted.`,
+      {
+        status: "consent_required",
+        message: error.message,
+        adminConsentUrl: error.adminConsentUrl,
+        requestedScopes: [...CORE_GRAPH_SCOPES],
+        documentationUrl:
+          "https://intuneassignmentchecker.ugurkoc.de/mcp#authentication",
+      },
+    );
+  }
   if (error instanceof SignInPendingError) {
     return toolResult(
-      `${error.message} Ask the user to complete the browser sign-in, then retry the same tool call.`,
+      `${error.message} Ask the user to complete Microsoft sign-in, then retry the same tool call.`,
       {
         status: "sign_in_pending",
         message: error.message,
         retryAfterSignIn: true,
         loginCommand: "npx -y intune-assignment-checker-mcp@latest login",
+        ...(error.deviceCode === null ? {} : { deviceCode: error.deviceCode }),
       },
     );
   }
