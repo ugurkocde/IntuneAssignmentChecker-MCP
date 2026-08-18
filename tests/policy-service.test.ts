@@ -19,6 +19,20 @@ function json(value: unknown, requestId?: string): Response {
   });
 }
 
+function graphError(
+  status: number,
+  code: string,
+  requestId?: string,
+): Response {
+  return new Response(
+    JSON.stringify({ error: { code, message: `Graph error ${code}` } }),
+    {
+      status,
+      headers: requestId === undefined ? {} : { "request-id": requestId },
+    },
+  );
+}
+
 describe("PolicyService", () => {
   it("returns an opaque cursor without exposing Graph continuation state", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
@@ -110,6 +124,262 @@ describe("PolicyService", () => {
       pendingCategories: 4,
       totalCategories: 5,
     });
+  });
+
+  it("uses direct category lookups for GUID searches and completes 404 categories", async () => {
+    const requestedUrls: URL[] = [];
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      requestedUrls.push(url);
+      if (
+        url.pathname ===
+        `/beta/deviceManagement/configurationPolicies/${policyId}`
+      ) {
+        return Promise.resolve(
+          json(
+            {
+              id: policyId,
+              name: "Direct policy",
+              platforms: "windows10",
+              roleScopeTagIds: ["0"],
+            },
+            "direct-policy-request",
+          ),
+        );
+      }
+      return Promise.resolve(
+        graphError(404, "Request_ResourceNotFound", "not-found-request"),
+      );
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.searchPolicies("token", authorization, {
+      query: ` ${policyId} `,
+      limit: 1,
+    });
+
+    expect(result.status).toBe("ok");
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({
+      id: policyId,
+      displayName: "Direct policy",
+      categoryId: "configurationPolicy",
+    });
+    expect(result.nextCursor).toBeNull();
+    expect(result.coverage).toMatchObject({
+      status: "complete",
+      continuationRequired: false,
+      successfulCategories: 5,
+      failedCategories: 0,
+      pendingCategories: 0,
+      totalCategories: 5,
+    });
+    expect(result.graphUsage).toMatchObject({ calls: 5, pages: 0 });
+    expect(requestedUrls).toHaveLength(5);
+    expect(
+      requestedUrls.every((url) => url.pathname.endsWith(`/${policyId}`)),
+    ).toBe(true);
+    expect(requestedUrls[0]?.searchParams.get("$select")).toBe(
+      "id,name,platforms,technologies,roleScopeTagIds",
+    );
+    expect(
+      result.coverage.sources.find((source) => source.source === "application"),
+    ).toMatchObject({ status: "possibly_rbac_filtered", code: null });
+  });
+
+  it("records non-404 GUID lookup failures and continues other categories", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.pathname.includes("/configurationPolicies/")) {
+        return Promise.resolve(
+          json({ id: policyId, name: "Configuration hit" }),
+        );
+      }
+      if (url.pathname.includes("/deviceConfigurations/")) {
+        return Promise.resolve(graphError(400, "BadRequest", "bad-request"));
+      }
+      if (url.pathname.includes("/mobileApps/")) {
+        return Promise.resolve(
+          json({
+            id: policyId,
+            displayName: "Application hit",
+            isAssigned: false,
+          }),
+        );
+      }
+      return Promise.resolve(graphError(404, "Request_ResourceNotFound"));
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.searchPolicies("token", authorization, {
+      query: policyId,
+      limit: 50,
+    });
+
+    expect(result.records.map((record) => record.categoryId)).toEqual([
+      "configurationPolicy",
+      "application",
+    ]);
+    expect(result.nextCursor).toBeNull();
+    expect(result.coverage).toMatchObject({
+      status: "partial",
+      successfulCategories: 4,
+      failedCategories: 1,
+      pendingCategories: 0,
+      totalCategories: 5,
+    });
+    expect(result.coverage.sources).toContainEqual(
+      expect.objectContaining({
+        source: "deviceConfiguration",
+        status: "failed",
+        code: "BadRequest",
+        requestIds: ["bad-request"],
+      }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("applies platform criteria to a GUID direct hit", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      json({
+        "@odata.type": "#microsoft.graph.androidManagedStoreApp",
+        id: policyId,
+        displayName: "Android app",
+        isAssigned: true,
+      }),
+    );
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.searchPolicies("token", authorization, {
+      query: policyId,
+      category: "application",
+      platform: "Windows",
+      limit: 50,
+    });
+
+    expect(result.records).toEqual([]);
+    expect(result.resultCount).toBe(0);
+    expect(result.nextCursor).toBeNull();
+    expect(result.coverage).toMatchObject({
+      status: "complete",
+      successfulCategories: 1,
+      failedCategories: 0,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rethrows authentication errors from GUID direct lookups", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(graphError(401, "InvalidAuthenticationToken"));
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    await expect(
+      service.searchPolicies("token", authorization, {
+        query: policyId,
+        category: "application",
+        limit: 50,
+      }),
+    ).rejects.toMatchObject({
+      name: "GraphRequestError",
+      status: 401,
+      code: "InvalidAuthenticationToken",
+    });
+  });
+
+  it("rejects a name-search cursor reused with a GUID query", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      json({
+        value: [
+          { id: policyId, name: "App Alpha" },
+          {
+            id: "44444444-4444-4444-8444-444444444444",
+            name: "App Beta",
+          },
+        ],
+      }),
+    );
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+    const first = await service.searchPolicies("token", authorization, {
+      query: "App",
+      category: "configurationPolicy",
+      limit: 1,
+    });
+
+    await expect(
+      service.searchPolicies("token", authorization, {
+        query: policyId,
+        category: "configurationPolicy",
+        limit: 1,
+        cursor: first.nextCursor ?? "",
+      }),
+    ).rejects.toThrow("The cursor does not match the supplied search filters.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops GUID lookups when the Graph budget is reached", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(graphError(404, "Request_ResourceNotFound"));
+    const service = new PolicyService({
+      config: { ...loadConfig({}), graphMaxCalls: 1 },
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const result = await service.searchPolicies("token", authorization, {
+      query: policyId,
+      limit: 50,
+    });
+
+    expect(result.nextCursor).toBeNull();
+    expect(result.coverage).toMatchObject({
+      status: "partial",
+      successfulCategories: 1,
+      failedCategories: 1,
+      pendingCategories: 3,
+      totalCategories: 5,
+    });
+    expect(result.coverage.sources).toContainEqual(
+      expect.objectContaining({
+        source: "deviceConfiguration",
+        status: "partial_budget",
+        code: "execution_budget_reached",
+      }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("normalizes polymorphic assignment targets, groups, and filters", async () => {
@@ -558,7 +828,7 @@ describe("PolicyService", () => {
     expect(result.assignments[20]?.targetName).toBeNull();
   });
 
-  it("lists applications directly assigned to All Devices in one expanded scan", async () => {
+  it("returns stale-false applications with expanded All Devices assignments", async () => {
     const fetchMock = vi.fn<typeof fetch>((request) => {
       const requestUrl =
         typeof request === "string"
@@ -568,7 +838,7 @@ describe("PolicyService", () => {
             : request.url;
       const url = new URL(requestUrl);
       expect(url.pathname).toBe("/beta/deviceAppManagement/mobileApps");
-      expect(url.searchParams.get("$filter")).toBe("isAssigned eq true");
+      expect(url.searchParams.get("$filter")).toBeNull();
       expect(url.searchParams.get("$top")).toBe("50");
       expect(url.searchParams.get("$expand")).toBe(
         "assignments($select=id,intent,target)",
@@ -580,7 +850,7 @@ describe("PolicyService", () => {
               "@odata.type": "#microsoft.graph.win32LobApp",
               id: policyId,
               displayName: "Contoso App",
-              isAssigned: true,
+              isAssigned: false,
               roleScopeTagIds: ["0"],
               assignments: [
                 {
@@ -802,9 +1072,7 @@ describe("PolicyService", () => {
       expect(url.searchParams.get("$expand")).toMatch(
         /^assignments\(\$select=id,/,
       );
-      expect(url.searchParams.get("$filter")).toBe(
-        url.pathname.endsWith("/mobileApps") ? "isAssigned eq true" : null,
-      );
+      expect(url.searchParams.get("$filter")).toBeNull();
     }
     expect(requestedUrls[4]?.searchParams.get("$expand")).toBe(
       "assignments($select=id,target)",
@@ -971,9 +1239,9 @@ describe("PolicyService", () => {
       intent: "available",
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(new URL(requestUrls[0] ?? "").searchParams.get("$filter")).toBe(
-      "isAssigned eq true",
-    );
+    expect(
+      new URL(requestUrls[0] ?? "").searchParams.get("$filter"),
+    ).toBeNull();
   });
 
   it("lists only policies with an empty assignment collection", async () => {

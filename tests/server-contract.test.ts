@@ -58,6 +58,9 @@ describe("MCP server contract", () => {
       tools.tools.find((tool) => tool.name === "search_policies")?.description,
     ).toMatch(/id and categoryId/i);
     expect(
+      tools.tools.find((tool) => tool.name === "search_policies")?.description,
+    ).toMatch(/GUID query is treated as a policy ID lookup/i);
+    expect(
       tools.tools.find((tool) => tool.name === "list_all_device_assignments")
         ?.description,
     ).toMatch(/apps assigned to All Devices/i);
@@ -69,6 +72,16 @@ describe("MCP server contract", () => {
       tools.tools.find((tool) => tool.name === "list_unassigned_policies")
         ?.description,
     ).toMatch(/unassigned apps/i);
+    for (const toolName of [
+      "search_policies",
+      "list_all_device_assignments",
+      "list_all_user_assignments",
+      "list_unassigned_policies",
+    ]) {
+      expect(
+        tools.tools.find((tool) => tool.name === toolName)?.description,
+      ).toMatch(/case-insensitive substring filter/i);
+    }
     expect(tools.tools.some((tool) => /graph request/i.test(tool.name))).toBe(
       false,
     );

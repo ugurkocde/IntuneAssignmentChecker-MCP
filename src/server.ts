@@ -428,7 +428,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "Search Intune policies",
       description:
-        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. Every record returns an id and categoryId; pass those values as policyId and category to get_policy_assignments. Display names are not unique: never silently choose one record when multiple results match. Search isAssigned values are Graph-reported hints; get_policy_assignments reconciles them against the assignment collection. Results can be RBAC-filtered for the signed-in administrator.",
+        "Searches supported Intune policy and application categories through internally generated Microsoft Graph /beta requests. A GUID query is treated as a policy ID lookup across the selected categories. Platform is a case-insensitive substring filter over normalized platform names, so broader terms match platform families. Every record returns an id and categoryId; pass those values as policyId and category to get_policy_assignments. Display names are not unique: never silently choose one record when multiple results match. Search isAssigned values are Graph-reported hints; get_policy_assignments reconciles them against the assignment collection. Results can be RBAC-filtered for the signed-in administrator.",
       inputSchema: z.object({
         query: z.string().max(200).optional(),
         category: PolicyCategorySchema.optional(),
@@ -470,7 +470,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "List assignments targeting All Devices",
       description:
-        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
+        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Platform is a case-insensitive substring filter over normalized platform names, so broader terms match platform families. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
       inputSchema: z.object({
         category: PolicyCategorySchema.optional(),
         platform: z.string().max(100).optional(),
@@ -513,7 +513,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "List assignments targeting All Users",
       description:
-        "Lists policies and applications that directly target All Users. For questions about apps assigned to All Users, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
+        "Lists policies and applications that directly target All Users. For questions about apps assigned to All Users, set category to application. Platform is a case-insensitive substring filter over normalized platform names, so broader terms match platform families. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
       inputSchema: z.object({
         category: PolicyCategorySchema.optional(),
         platform: z.string().max(100).optional(),
@@ -556,7 +556,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
     {
       title: "List unassigned Intune policies",
       description:
-        "Lists supported Intune policies and applications whose assignment collection is empty. For unassigned apps, set category to application. Results include stable policy IDs, category IDs, platform metadata, pageSummary, explicit coverage, and an opaque continuation cursor. graphUsage describes only the current tool call; resultCount is the number of records on this page.",
+        "Lists supported Intune policies and applications whose assignment collection is empty. For unassigned apps, set category to application. Platform is a case-insensitive substring filter over normalized platform names, so broader terms match platform families. Results include stable policy IDs, category IDs, platform metadata, pageSummary, explicit coverage, and an opaque continuation cursor. graphUsage describes only the current tool call; resultCount is the number of records on this page.",
       inputSchema: z.object({
         category: PolicyCategorySchema.optional(),
         platform: z.string().max(100).optional(),

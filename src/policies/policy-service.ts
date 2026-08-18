@@ -334,6 +334,64 @@ export class PolicyService {
       state.criteria.category === null
         ? POLICY_CATEGORIES
         : [getCategoryDefinition(state.criteria.category)];
+    if (GUID_PATTERN.test(state.criteria.query)) {
+      const records: PolicySummary[] = [];
+      const completedCategories: PolicyCategory[] = [];
+
+      for (const definition of categories) {
+        try {
+          const result = await client.getObject<Record<string, unknown>>(
+            `${definition.path}/${encodeURIComponent(state.criteria.query)}`,
+            { $select: definition.select },
+          );
+          upsertCoverage(
+            state.coverage,
+            successfulSource(definition.id, result.requestId),
+          );
+          const policy = normalizePolicy(definition, result.value);
+          if (
+            policy !== null &&
+            matchesPolicy(policy, "", state.criteria.platform)
+          ) {
+            records.push(policy);
+          }
+          completedCategories.push(definition.id);
+        } catch (error: unknown) {
+          if (
+            error instanceof GraphRequestError &&
+            error.isAuthenticationError
+          ) {
+            throw error;
+          }
+          if (error instanceof GraphRequestError && error.status === 404) {
+            upsertCoverage(
+              state.coverage,
+              successfulSource(definition.id, error.requestId),
+            );
+            completedCategories.push(definition.id);
+            continue;
+          }
+          upsertCoverage(state.coverage, failedSource(definition.id, error));
+          if (error instanceof GraphBudgetError) break;
+          completedCategories.push(definition.id);
+        }
+      }
+
+      const coverage = makeCoverage(state.coverage, {
+        expected: categories.map((category) => category.id),
+        completed: completedCategories,
+      });
+      return {
+        schemaVersion: 1,
+        status: coverage.status === "complete" ? "ok" : "partial",
+        tenantId,
+        records,
+        resultCount: records.length,
+        nextCursor: null,
+        coverage,
+        graphUsage: client.budget.snapshot(),
+      };
+    }
     if (input.cursor !== undefined) {
       const retriedCategory = categories[state.categoryIndex];
       if (retriedCategory !== undefined) {
@@ -713,9 +771,6 @@ export class PolicyService {
                 query: {
                   $select: definition.select,
                   $expand: `assignments($select=${definition.assignmentSelect})`,
-                  ...(definition.id === "application"
-                    ? { $filter: "isAssigned eq true" }
-                    : {}),
                   $top: 50,
                 },
               }

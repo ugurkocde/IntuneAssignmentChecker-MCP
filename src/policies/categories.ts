@@ -170,6 +170,7 @@ export function normalizePolicy(
   };
 }
 
+/** Platform filters are case-insensitive substrings of normalized names, so broad terms match families. */
 export function matchesPolicy(
   policy: PolicySummary,
   query: string,
