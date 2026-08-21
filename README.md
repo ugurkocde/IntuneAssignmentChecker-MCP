@@ -184,6 +184,18 @@ node dist/index.js login --device-code
 
 Set `IAC_MCP_AUTO_SIGN_IN=false` if model-triggered tool calls must return `auth_required` instead of opening a browser.
 
+### Diagnostics
+
+The server logs to stderr only; stdout stays reserved for MCP JSON-RPC framing.
+Set `IAC_MCP_LOG_LEVEL` to `debug`, `info` (default), `warn`, or `error`. The
+startup line includes the running version, and every tool result carries a
+correlation ID that matches a stderr entry:
+
+```bash
+export IAC_MCP_LOG_LEVEL=debug
+node dist/index.js --version
+```
+
 ## MCP client configuration during development
 
 Build first, then point the client to the absolute local file:

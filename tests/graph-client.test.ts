@@ -143,4 +143,73 @@ describe("GraphClient URL policy", () => {
       requestId: "request-1 forged-log-line",
     });
   });
+
+  it("honors HTTP-date Retry-After headers on throttled responses", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "TooManyRequests" } }), {
+          status: 429,
+          headers: {
+            "retry-after": "Thu, 01 Jan 1970 00:00:00 GMT",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ value: [] }), { status: 200 }),
+      );
+    await expect(
+      client(fetchMock).getPage({
+        path: "/deviceManagement/configurationPolicies",
+      }),
+    ).resolves.toMatchObject({ value: [] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries transient server errors before returning the page", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { code: "InternalServerError" } }),
+          { status: 500 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ value: [{ id: "1" }] }), {
+          status: 200,
+        }),
+      );
+    await expect(
+      client(fetchMock).getPage({
+        path: "/deviceManagement/configurationPolicies",
+      }),
+    ).resolves.toMatchObject({ value: [{ id: "1" }] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("surfaces a network_error after exhausting network retries", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("socket hang up"));
+    await expect(
+      client(fetchMock).getPage({
+        path: "/deviceManagement/configurationPolicies",
+      }),
+    ).rejects.toMatchObject({ code: "network_error", status: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("maps non-JSON success payloads to an invalid_json error", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response("<html>gateway timeout</html>", { status: 200 }),
+      );
+    await expect(
+      client(fetchMock).getPage({
+        path: "/deviceManagement/configurationPolicies",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_json" });
+  });
 });

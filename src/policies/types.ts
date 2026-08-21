@@ -44,16 +44,12 @@ export interface SearchPoliciesResult {
 export interface AssignmentRecord {
   readonly schemaVersion: 1;
   readonly tenantId: string;
-  readonly subjectType: null;
-  readonly subjectId: null;
-  readonly subjectName: null;
   readonly categoryId: PolicyCategory;
   readonly category: string;
   readonly policyId: string;
   readonly policyName: string;
   readonly platform: string | null;
   readonly roleScopeTagIds: readonly string[];
-  readonly roleScopeTags: readonly string[];
   readonly assignmentId: string | null;
   readonly assignmentMode: "Include" | "Exclude" | "Unknown";
   readonly targetType: "AllUsers" | "AllDevices" | "Group" | "Unknown";
@@ -65,8 +61,6 @@ export interface AssignmentRecord {
   readonly filterMode: string | null;
   readonly filterRule: string | null;
   readonly filterPlatform: string | null;
-  readonly effectiveState: null;
-  readonly reasonChain: readonly unknown[];
   readonly assignmentReason: string;
   readonly source: string;
 }

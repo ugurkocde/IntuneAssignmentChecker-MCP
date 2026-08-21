@@ -1,4 +1,5 @@
 import { GUID_PATTERN, type AppConfig } from "../config.js";
+import { TtlCache } from "../cache/ttl-cache.js";
 import { CursorError, type CursorStore } from "../cursors/cursor-store.js";
 import { GraphClient } from "../graph/client.js";
 import { GraphBudgetError, GraphRequestError } from "../graph/errors.js";
@@ -273,7 +274,7 @@ function hasExpandedAssignments(raw: Record<string, unknown>): boolean {
   return Array.isArray(raw.assignments);
 }
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   values: readonly T[],
   concurrency: number,
   callback: (value: T) => Promise<R>,
@@ -295,7 +296,28 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+type PageFailureAction = "budget" | "skip";
+
+function handlePageFailure(
+  coverage: CoverageSource[],
+  source: string,
+  error: unknown,
+): PageFailureAction {
+  if (error instanceof GraphRequestError && error.isAuthenticationError) {
+    throw error;
+  }
+  upsertCoverage(coverage, failedSource(source, error));
+  return error instanceof GraphBudgetError ? "budget" : "skip";
+}
+
+export const LOOKUP_CACHE_TTL_MS = 10 * 60 * 1_000;
+
 export class PolicyService {
+  private readonly groupNameCache = new TtlCache<string>(LOOKUP_CACHE_TTL_MS);
+  private readonly filterDetailsCache = new TtlCache<AssignmentFilterDetails>(
+    LOOKUP_CACHE_TTL_MS,
+  );
+
   constructor(private readonly dependencies: PolicyServiceDependencies) {}
 
   async searchPolicies(
@@ -384,11 +406,9 @@ export class PolicyService {
         state.nextLink = page.nextLink;
         if (state.nextLink === null) state.categoryIndex += 1;
       } catch (error: unknown) {
-        if (error instanceof GraphRequestError && error.isAuthenticationError) {
-          throw error;
-        }
-        upsertCoverage(state.coverage, failedSource(definition.id, error));
-        if (error instanceof GraphBudgetError) {
+        if (
+          handlePageFailure(state.coverage, definition.id, error) === "budget"
+        ) {
           stoppedByBudget = true;
           break;
         }
@@ -501,11 +521,9 @@ export class PolicyService {
         );
         if (state.collectionComplete) break;
       } catch (error: unknown) {
-        if (error instanceof GraphRequestError && error.isAuthenticationError) {
-          throw error;
-        }
-        upsertCoverage(state.coverage, failedSource("assignments", error));
-        if (error instanceof GraphBudgetError) {
+        if (
+          handlePageFailure(state.coverage, "assignments", error) === "budget"
+        ) {
           stoppedByBudget = true;
         } else {
           state.nextLink = null;
@@ -529,6 +547,7 @@ export class PolicyService {
       client,
       rawAssignments,
       state.coverage,
+      partition,
     );
     const assignments = rawAssignments.map((assignment) =>
       normalizeAssignmentRecord({
@@ -687,14 +706,7 @@ export class PolicyService {
             };
           }
         } catch (error: unknown) {
-          if (
-            error instanceof GraphRequestError &&
-            error.isAuthenticationError
-          ) {
-            throw error;
-          }
-          upsertCoverage(state.coverage, failedSource(source, error));
-          if (error instanceof GraphBudgetError) {
+          if (handlePageFailure(state.coverage, source, error) === "budget") {
             stoppedByBudget = true;
             break;
           }
@@ -758,11 +770,9 @@ export class PolicyService {
         state.nextLink = page.nextLink;
         if (page.nextLink === null) state.categoryIndex += 1;
       } catch (error: unknown) {
-        if (error instanceof GraphRequestError && error.isAuthenticationError) {
-          throw error;
-        }
-        upsertCoverage(state.coverage, failedSource(definition.id, error));
-        if (error instanceof GraphBudgetError) {
+        if (
+          handlePageFailure(state.coverage, definition.id, error) === "budget"
+        ) {
           stoppedByBudget = true;
           break;
         }
@@ -776,6 +786,7 @@ export class PolicyService {
       client,
       pending.map((item) => item.assignment),
       state.coverage,
+      partition,
     );
     const assignments = pending.map((item) =>
       normalizeAssignmentRecord({
@@ -914,11 +925,9 @@ export class PolicyService {
         state.nextLink = page.nextLink;
         if (page.nextLink === null) state.categoryIndex += 1;
       } catch (error: unknown) {
-        if (error instanceof GraphRequestError && error.isAuthenticationError) {
-          throw error;
-        }
-        upsertCoverage(state.coverage, failedSource(definition.id, error));
-        if (error instanceof GraphBudgetError) {
+        if (
+          handlePageFailure(state.coverage, definition.id, error) === "budget"
+        ) {
           stoppedByBudget = true;
           break;
         }
@@ -1005,6 +1014,7 @@ export class PolicyService {
     client: GraphClient,
     assignments: readonly Record<string, unknown>[],
     coverage: CoverageSource[],
+    partition: string,
   ): Promise<{
     groups: ReadonlyMap<string, string>;
     filters: ReadonlyMap<string, AssignmentFilterDetails>;
@@ -1046,13 +1056,22 @@ export class PolicyService {
     }
 
     const resolveGroup = async (id: string): Promise<void> => {
+      const cacheKey = `group:${partition}:${id}`;
+      const cachedName = this.groupNameCache.get(cacheKey);
+      if (cachedName !== undefined) {
+        groups.set(id, cachedName);
+        return;
+      }
       try {
         const response = await client.getObject<Record<string, unknown>>(
           `/groups/${encodeURIComponent(id)}`,
           { $select: "id,displayName" },
         );
         const name = sanitizeGraphText(response.value.displayName, 300);
-        if (name !== null) groups.set(id, name);
+        if (name !== null) {
+          groups.set(id, name);
+          this.groupNameCache.set(cacheKey, name);
+        }
         upsertCoverage(
           coverage,
           successfulSource("groupLookups", response.requestId),
@@ -1063,16 +1082,24 @@ export class PolicyService {
     };
 
     const resolveFilter = async (id: string): Promise<void> => {
+      const cacheKey = `filter:${partition}:${id}`;
+      const cachedDetails = this.filterDetailsCache.get(cacheKey);
+      if (cachedDetails !== undefined) {
+        filters.set(id, cachedDetails);
+        return;
+      }
       try {
         const response = await client.getObject<Record<string, unknown>>(
           `/deviceManagement/assignmentFilters/${encodeURIComponent(id)}`,
           { $select: "id,displayName,platform,rule" },
         );
-        filters.set(id, {
+        const details: AssignmentFilterDetails = {
           displayName: sanitizeGraphText(response.value.displayName, 300),
           platform: sanitizeGraphText(response.value.platform, 100),
           rule: sanitizeGraphText(response.value.rule, 1_000),
-        });
+        };
+        filters.set(id, details);
+        this.filterDetailsCache.set(cacheKey, details);
         upsertCoverage(
           coverage,
           successfulSource("filterLookups", response.requestId),
@@ -1082,8 +1109,10 @@ export class PolicyService {
       }
     };
 
-    await mapWithConcurrency(groupIds.slice(0, 20), 4, resolveGroup);
-    await mapWithConcurrency(filterIds.slice(0, 10), 4, resolveFilter);
+    await Promise.all([
+      mapWithConcurrency(groupIds.slice(0, 20), 4, resolveGroup),
+      mapWithConcurrency(filterIds.slice(0, 10), 4, resolveFilter),
+    ]);
     return { groups, filters };
   }
 }

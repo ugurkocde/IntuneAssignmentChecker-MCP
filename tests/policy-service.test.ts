@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../src/config.js";
 import { CursorStore } from "../src/cursors/cursor-store.js";
-import { PolicyService } from "../src/policies/policy-service.js";
+import {
+  mapWithConcurrency,
+  PolicyService,
+} from "../src/policies/policy-service.js";
 
 const policyId = "11111111-1111-4111-8111-111111111111";
 const groupId = "22222222-2222-4222-8222-222222222222";
@@ -1056,5 +1059,190 @@ describe("PolicyService", () => {
     expect(requestUrl.searchParams.get("$expand")).toBe(
       "assignments($select=id,intent,target)",
     );
+  });
+});
+
+describe("PolicyService lookup caching", () => {
+  it("reuses cached group and filter lookups across calls within a partition", async () => {
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      requestedPaths.push(url.pathname);
+      if (url.pathname.endsWith(`/configurationPolicies/${policyId}`)) {
+        return Promise.resolve(
+          json({
+            id: policyId,
+            name: "Cached lookups",
+            platforms: "windows10",
+          }),
+        );
+      }
+      if (
+        url.pathname.endsWith(`/configurationPolicies/${policyId}/assignments`)
+      ) {
+        return Promise.resolve(
+          json({
+            value: [
+              {
+                id: `${policyId}_${groupId}`,
+                target: {
+                  "@odata.type": "#microsoft.graph.groupAssignmentTarget",
+                  groupId,
+                  deviceAndAppManagementAssignmentFilterId: filterId,
+                  deviceAndAppManagementAssignmentFilterType: "include",
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.pathname.endsWith(`/groups/${groupId}`)) {
+        return Promise.resolve(json({ id: groupId, displayName: "Pilot" }));
+      }
+      if (url.pathname.endsWith(`/assignmentFilters/${filterId}`)) {
+        return Promise.resolve(
+          json({
+            id: filterId,
+            displayName: "Filter A",
+            platform: "windows10AndLater",
+            rule: "rule",
+          }),
+        );
+      }
+      return Promise.resolve(new Response("not found", { status: 404 }));
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    const first = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "configurationPolicy",
+      limit: 100,
+    });
+    const pathsAfterFirstCall = [...requestedPaths];
+    const second = await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "configurationPolicy",
+      limit: 100,
+    });
+
+    expect(first.assignments[0]).toMatchObject({
+      targetName: "Pilot",
+      filterName: "Filter A",
+    });
+    expect(second.assignments[0]).toMatchObject({
+      targetName: "Pilot",
+      filterName: "Filter A",
+    });
+    // The second call must only re-fetch the policy and its assignments;
+    // group and filter names come from the TTL cache.
+    expect(pathsAfterFirstCall).toHaveLength(4);
+    expect(requestedPaths).toEqual([
+      ...pathsAfterFirstCall,
+      `/beta/deviceManagement/configurationPolicies/${policyId}`,
+      `/beta/deviceManagement/configurationPolicies/${policyId}/assignments`,
+    ]);
+  });
+
+  it("does not share cached lookups across authorization partitions", async () => {
+    const fetchMock = vi.fn<typeof fetch>((request) => {
+      const requestUrl =
+        typeof request === "string"
+          ? request
+          : request instanceof URL
+            ? request.href
+            : request.url;
+      const url = new URL(requestUrl);
+      if (url.pathname.endsWith(`/configurationPolicies/${policyId}`)) {
+        return Promise.resolve(
+          json({ id: policyId, name: "Partitioned", platforms: "windows10" }),
+        );
+      }
+      if (
+        url.pathname.endsWith(`/configurationPolicies/${policyId}/assignments`)
+      ) {
+        return Promise.resolve(
+          json({
+            value: [
+              {
+                id: `${policyId}_${groupId}`,
+                target: {
+                  "@odata.type": "#microsoft.graph.groupAssignmentTarget",
+                  groupId,
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (url.pathname.endsWith(`/groups/${groupId}`)) {
+        return Promise.resolve(json({ id: groupId, displayName: "Pilot" }));
+      }
+      throw new Error(`Unexpected Graph path: ${url.pathname}`);
+    });
+    const service = new PolicyService({
+      config: loadConfig({}),
+      cursorStore: new CursorStore(),
+      fetchImplementation: fetchMock,
+    });
+
+    await service.getPolicyAssignments("token", authorization, {
+      policyId,
+      category: "configurationPolicy",
+      limit: 100,
+    });
+    await service.getPolicyAssignments(
+      "token",
+      { tenantId: "tenant-b", principalId: "principal-b" },
+      { policyId, category: "configurationPolicy", limit: 100 },
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+  });
+});
+
+describe("mapWithConcurrency", () => {
+  it("preserves result order regardless of completion timing", async () => {
+    const results = await mapWithConcurrency(
+      [40, 10, 30, 20],
+      4,
+      async (delay) => {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return delay * 2;
+      },
+    );
+    expect(results).toEqual([80, 20, 60, 40]);
+  });
+
+  it("never runs more callbacks concurrently than the configured limit", async () => {
+    let running = 0;
+    let peak = 0;
+    await mapWithConcurrency([1, 2, 3, 4, 5, 6, 7, 8], 3, async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      running -= 1;
+      return true;
+    });
+    expect(peak).toBe(3);
+  });
+
+  it("propagates the first callback rejection", async () => {
+    await expect(
+      mapWithConcurrency([1, 2], 2, (value) =>
+        value === 2
+          ? Promise.reject(new Error("boom"))
+          : Promise.resolve(value),
+      ),
+    ).rejects.toThrow(/boom/i);
   });
 });

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
+import type { AccessContext } from "./auth/auth-manager.js";
 import { AuthManager } from "./auth/auth-manager.js";
 import {
   AuthConfigurationError,
@@ -13,22 +13,27 @@ import {
 import { type AppConfig, GUID_PATTERN } from "./config.js";
 import { CursorError, CursorStore } from "./cursors/cursor-store.js";
 import { GraphRequestError } from "./graph/errors.js";
+import { logger } from "./logger.js";
+import { packageVersion } from "./package-metadata.js";
 import {
+  type PolicyCategory,
   PolicyCategorySchema,
   type PolicySummary,
 } from "./policies/categories.js";
-import { PolicyService } from "./policies/policy-service.js";
+import {
+  type AuthorizationPartition,
+  PolicyService,
+} from "./policies/policy-service.js";
 import type {
   AllDeviceAssignmentsResult,
+  AllUserAssignmentsResult,
   AssignmentRecord,
   Coverage,
+  PolicyAssignmentsResult,
+  SearchPoliciesResult,
   UnassignedPoliciesResult,
 } from "./policies/types.js";
 import { quoteUntrusted, redactSensitiveText } from "./security/sanitize.js";
-
-const packageMetadata = createRequire(import.meta.url)("../package.json") as {
-  readonly version: string;
-};
 
 export interface ServerDependencies {
   readonly config: AppConfig;
@@ -37,8 +42,172 @@ export interface ServerDependencies {
   readonly fetchImplementation?: typeof fetch;
 }
 
-const GenericOutputSchema = z.looseObject({
+const NullableStringSchema = z.nullable(z.string());
+const StringArraySchema = z.array(z.string());
+
+const GraphUsageSchema = z.looseObject({
+  calls: z.number(),
+  pages: z.number(),
+  elapsedMs: z.number(),
+});
+
+const CoverageSourceSchema = z.looseObject({
+  source: z.string(),
   status: z.string(),
+  code: NullableStringSchema,
+  requestIds: StringArraySchema,
+});
+
+const CoverageSchema = z.looseObject({
+  status: z.enum(["complete", "partial"]),
+  continuationRequired: z.boolean(),
+  authorizationContext: z.literal("delegated_may_be_rbac_filtered"),
+  successfulCategories: z.number(),
+  failedCategories: z.number(),
+  pendingCategories: z.number(),
+  totalCategories: z.number(),
+  successfulSources: z.number(),
+  failedSources: z.number(),
+  sources: z.array(CoverageSourceSchema),
+});
+
+const PolicySummarySchema = z.looseObject({
+  id: z.string(),
+  displayName: z.string(),
+  categoryId: z.string(),
+  category: z.string(),
+  platform: NullableStringSchema,
+  technology: NullableStringSchema,
+  graphType: NullableStringSchema,
+  roleScopeTagIds: StringArraySchema,
+  isAssigned: z.union([z.boolean(), z.null()]),
+});
+
+const AssignmentRecordSchema = z.looseObject({
+  schemaVersion: z.literal(1),
+  tenantId: z.string(),
+  categoryId: z.string(),
+  category: z.string(),
+  policyId: z.string(),
+  policyName: z.string(),
+  platform: NullableStringSchema,
+  roleScopeTagIds: StringArraySchema,
+  assignmentId: NullableStringSchema,
+  assignmentMode: z.string(),
+  targetType: z.string(),
+  targetId: NullableStringSchema,
+  targetName: NullableStringSchema,
+  intent: NullableStringSchema,
+  filterId: NullableStringSchema,
+  filterName: NullableStringSchema,
+  filterMode: NullableStringSchema,
+  filterRule: NullableStringSchema,
+  filterPlatform: NullableStringSchema,
+  assignmentReason: z.string(),
+  source: z.string(),
+});
+
+const CompactPolicyRecordSchema = z.looseObject({
+  id: z.string(),
+  displayName: z.string(),
+  categoryId: z.string(),
+  platform: NullableStringSchema,
+  roleScopeTagIds: StringArraySchema,
+});
+
+const ValueCountSchema = z.looseObject({
+  value: z.union([z.string(), z.null()]),
+  count: z.number(),
+});
+
+const ConnectionStatusOutputSchema = z.looseObject({
+  status: z.string(),
+  state: z.string().optional(),
+  tenantId: NullableStringSchema.optional(),
+  accountUsername: NullableStringSchema.optional(),
+  accountName: NullableStringSchema.optional(),
+  grantedScopes: StringArraySchema.optional(),
+  requestedScopes: StringArraySchema.optional(),
+  cacheBackend: z.string().optional(),
+  cacheProtected: z.boolean().optional(),
+  autoSignIn: z.boolean().optional(),
+  message: z.string().optional(),
+});
+
+const SearchPoliciesOutputSchema = z.looseObject({
+  status: z.enum(["ok", "partial"]),
+  schemaVersion: z.literal(1),
+  tenantId: z.string(),
+  records: z.array(PolicySummarySchema),
+  resultCount: z.number(),
+  nextCursor: NullableStringSchema,
+  coverage: CoverageSchema,
+  graphUsage: GraphUsageSchema,
+});
+
+const CompactFilterSchema = z.looseObject({
+  id: z.string(),
+  name: NullableStringSchema,
+  mode: NullableStringSchema,
+  platform: NullableStringSchema,
+  rule: NullableStringSchema,
+});
+
+const CompactAssignmentSchema = z.looseObject({
+  policyId: z.string(),
+  policyName: z.string(),
+  categoryId: z.string(),
+  platform: NullableStringSchema,
+  roleScopeTagIds: StringArraySchema,
+  assignmentId: NullableStringSchema,
+  targetType: z.string(),
+  intent: NullableStringSchema,
+  filter: z.union([z.null(), CompactFilterSchema]),
+});
+
+const TargetAssignmentsOutputSchema = z.looseObject({
+  status: z.enum(["ok", "partial"]),
+  schemaVersion: z.literal(1),
+  tenantId: z.string(),
+  resultCount: z.number(),
+  nextCursor: NullableStringSchema,
+  coverage: CoverageSchema,
+  graphUsage: GraphUsageSchema,
+  pageSummary: z.looseObject({
+    assignmentRecords: z.number(),
+    uniquePolicies: z.number(),
+    byCategory: z.array(ValueCountSchema),
+    byIntent: z.array(ValueCountSchema),
+  }),
+  assignments: z.array(CompactAssignmentSchema),
+});
+
+const UnassignedPoliciesOutputSchema = z.looseObject({
+  status: z.enum(["ok", "partial"]),
+  schemaVersion: z.literal(1),
+  tenantId: z.string(),
+  resultCount: z.number(),
+  nextCursor: NullableStringSchema,
+  coverage: CoverageSchema,
+  graphUsage: GraphUsageSchema,
+  pageSummary: z.looseObject({
+    policies: z.number(),
+    byCategory: z.array(ValueCountSchema),
+    byPlatform: z.array(ValueCountSchema),
+  }),
+  records: z.array(CompactPolicyRecordSchema),
+});
+
+const PolicyAssignmentsOutputSchema = z.looseObject({
+  status: z.enum(["ok", "partial"]),
+  schemaVersion: z.literal(1),
+  tenantId: z.string(),
+  policy: PolicySummarySchema,
+  assignments: z.array(AssignmentRecordSchema),
+  resultCount: z.number(),
+  nextCursor: NullableStringSchema,
+  coverage: CoverageSchema,
+  graphUsage: GraphUsageSchema,
 });
 
 const GuidSchema = z
@@ -87,10 +256,12 @@ function describeCoverage(coverage: {
   return details.join(" ");
 }
 
+const cursorTtlMinutes = Math.round(CursorStore.defaultTtlMs / 60_000);
+
 function describeContinuation(nextCursor: string | null): string {
   return nextCursor === null
     ? "No continuation cursor was returned."
-    : `Continue by calling the same tool with this single-use nextCursor within 10 minutes: ${nextCursor}`;
+    : `Continue by calling the same tool with this single-use nextCursor within ${cursorTtlMinutes} minutes: ${nextCursor}`;
 }
 
 const untrustedDataNotice =
@@ -106,13 +277,18 @@ function quoteOptional(value: string | null, maximumLength = 300): string {
   return quoteUntrusted(boundedValue);
 }
 
+function formatFilterName(assignment: AssignmentRecord): string {
+  if (assignment.filterId === null) return "none";
+  return quoteOptional(assignment.filterName);
+}
+
 function formatPolicyRecords(records: readonly PolicySummary[]): string {
   if (records.length === 0) return "Returned page records: none.";
   return [
     `Returned page records (${records.length}, complete for this page):`,
     ...records.map(
       (record, index) =>
-        `${index + 1}. ${quoteUntrusted(record.displayName)} [policyId: ${quoteUntrusted(record.id)}; category: ${record.categoryId}; platform: ${quoteOptional(record.platform)}; graphReportedIsAssigned: ${record.isAssigned === null ? "unknown" : String(record.isAssigned)} (unverified; use get_policy_assignments)]`,
+        `${index + 1}. ${quoteUntrusted(record.displayName)} [policyId: ${quoteUntrusted(record.id)}; category: ${record.categoryId}]`,
     ),
   ].join("\n");
 }
@@ -141,11 +317,6 @@ function describePolicySelection(
   return `Policy display names are not unique identifiers.${duplicateNotice}${paginationNotice} If multiple records match, do not silently choose one; analyze every matching record or ask the user to disambiguate using policyId and category.`;
 }
 
-function formatFilter(assignment: AssignmentRecord): string {
-  if (assignment.filterId === null) return "none";
-  return `${quoteOptional(assignment.filterName)} [id: ${quoteUntrusted(assignment.filterId)}; mode: ${quoteOptional(assignment.filterMode)}; platform: ${quoteOptional(assignment.filterPlatform)}; rule: ${quoteOptional(assignment.filterRule)}]`;
-}
-
 function formatTargetAssignments(
   assignments: readonly AssignmentRecord[],
 ): string {
@@ -154,7 +325,7 @@ function formatTargetAssignments(
     `Returned page records (${assignments.length}, complete for this page):`,
     ...assignments.map(
       (assignment, index) =>
-        `${index + 1}. ${quoteUntrusted(assignment.policyName)} [policyId: ${quoteUntrusted(assignment.policyId)}; category: ${assignment.categoryId}; platform: ${quoteOptional(assignment.platform)}; intent: ${quoteOptional(assignment.intent)}; target: ${assignment.targetType}; assignmentId: ${assignment.assignmentId === null ? "not specified" : quoteUntrusted(assignment.assignmentId)}; filter: ${formatFilter(assignment)}]`,
+        `${index + 1}. ${quoteUntrusted(assignment.policyName)} [policyId: ${quoteUntrusted(assignment.policyId)}; intent: ${quoteOptional(assignment.intent)}; target: ${assignment.targetType}; filter: ${formatFilterName(assignment)}]`,
     ),
   ].join("\n");
 }
@@ -167,7 +338,7 @@ function formatPolicyAssignments(
     `Returned page records (${assignments.length}, complete for this page):`,
     ...assignments.map(
       (assignment, index) =>
-        `${index + 1}. [assignmentId: ${assignment.assignmentId === null ? "not specified" : quoteUntrusted(assignment.assignmentId)}; mode: ${assignment.assignmentMode}; targetType: ${assignment.targetType}; targetName: ${quoteOptional(assignment.targetName)}; targetId: ${assignment.targetId === null ? "not specified" : quoteUntrusted(assignment.targetId)}; intent: ${quoteOptional(assignment.intent)}; filter: ${formatFilter(assignment)}]`,
+        `${index + 1}. [targetType: ${assignment.targetType}; targetName: ${quoteOptional(assignment.targetName)}; mode: ${assignment.assignmentMode}; intent: ${quoteOptional(assignment.intent)}; filter: ${formatFilterName(assignment)}]`,
     ),
   ].join("\n");
 }
@@ -209,6 +380,19 @@ function compactCoverage(coverage: Coverage): Coverage {
   };
 }
 
+function compactGraphUsage(usage: {
+  calls: number;
+  pages: number;
+  elapsedMs: number;
+}) {
+  return {
+    calls: usage.calls,
+    pages: usage.pages,
+    elapsedMs: usage.elapsedMs,
+    scope: "thisToolCallOnly",
+  };
+}
+
 function compactTargetAssignments(result: AllDeviceAssignmentsResult) {
   const assignments = result.assignments.map((assignment) => ({
     policyId: assignment.policyId,
@@ -237,12 +421,7 @@ function compactTargetAssignments(result: AllDeviceAssignmentsResult) {
     resultCount: assignments.length,
     nextCursor: result.nextCursor,
     coverage: compactCoverage(result.coverage),
-    graphUsage: {
-      calls: result.graphUsage.calls,
-      pages: result.graphUsage.pages,
-      elapsedMs: result.graphUsage.elapsedMs,
-      scope: "thisToolCallOnly",
-    },
+    graphUsage: compactGraphUsage(result.graphUsage),
     pageSummary: {
       assignmentRecords: result.assignments.length,
       uniquePolicies: new Set(
@@ -274,12 +453,7 @@ function compactUnassignedPolicies(result: UnassignedPoliciesResult) {
     resultCount: records.length,
     nextCursor: result.nextCursor,
     coverage: compactCoverage(result.coverage),
-    graphUsage: {
-      calls: result.graphUsage.calls,
-      pages: result.graphUsage.pages,
-      elapsedMs: result.graphUsage.elapsedMs,
-      scope: "thisToolCallOnly",
-    },
+    graphUsage: compactGraphUsage(result.graphUsage),
     pageSummary: {
       policies: result.records.length,
       byCategory: countValues(
@@ -350,8 +524,26 @@ function errorResult(error: unknown) {
         true,
       );
     }
-    process.stderr.write(
-      `[iac-mcp] correlation=${correlationId} code=${error.code} graphRequestId=${error.requestId ?? "none"}\n`,
+    if (error.status === 404) {
+      logger.error(
+        `correlation=${correlationId} code=${error.code} graphRequestId=${error.requestId ?? "none"}`,
+      );
+      return toolResult(
+        "No Microsoft Graph object exists for the supplied identifier. Re-run search_policies to obtain a valid policyId together with its categoryId, then retry.",
+        {
+          status: "not_found",
+          httpStatus: error.status,
+          code: error.code,
+          message:
+            "The requested policy or object was not found in Microsoft Graph.",
+          graphRequestId: error.requestId,
+          correlationId,
+        },
+        true,
+      );
+    }
+    logger.error(
+      `correlation=${correlationId} code=${error.code} graphRequestId=${error.requestId ?? "none"}`,
     );
     return toolResult(
       `The read-only Microsoft Graph request failed (${error.code}). Correlation ID: ${correlationId}`,
@@ -367,8 +559,8 @@ function errorResult(error: unknown) {
       true,
     );
   }
-  process.stderr.write(
-    `[iac-mcp] correlation=${correlationId} code=unexpected_error detail=${redactSensitiveText(error)}\n`,
+  logger.error(
+    `correlation=${correlationId} code=unexpected_error detail=${redactSensitiveText(error)}`,
   );
   return toolResult(
     `The tool could not complete. Correlation ID: ${correlationId}`,
@@ -383,6 +575,27 @@ function errorResult(error: unknown) {
   );
 }
 
+interface ListToolDefinition<TResult> {
+  readonly name: string;
+  readonly title: string;
+  readonly description: string;
+  readonly outputSchema: z.ZodType;
+  readonly run: (
+    service: PolicyService,
+    access: AccessContext,
+    input: {
+      limit: number;
+      category?: PolicyCategory;
+      platform?: string;
+      cursor?: string;
+    },
+  ) => Promise<TResult>;
+  readonly render: (result: TResult) => {
+    text: string;
+    structured: Record<string, unknown>;
+  };
+}
+
 export function createMcpServer(dependencies: ServerDependencies): McpServer {
   const auth = dependencies.authManager ?? new AuthManager(dependencies.config);
   const cursorStore = dependencies.cursorStore ?? new CursorStore();
@@ -395,8 +608,33 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
   });
   const server = new McpServer({
     name: "intune-assignment-checker-mcp",
-    version: packageMetadata.version,
+    version: packageVersion,
   });
+
+  const callGraph = async <T>(
+    run: (access: AccessContext) => Promise<T>,
+  ): Promise<T> => {
+    const access = await auth.getAccessContext({
+      allowInteractive: dependencies.config.autoSignIn,
+    });
+    try {
+      return await run(access);
+    } catch (error: unknown) {
+      // A mid-flight token rejection usually heals with one silent refresh;
+      // only surface reauthorization when that retry also fails.
+      if (
+        !(error instanceof GraphRequestError) ||
+        !error.isAuthenticationError
+      ) {
+        throw error;
+      }
+      const refreshed = await auth.getAccessContext({
+        allowInteractive: false,
+        forceRefresh: true,
+      });
+      return run(refreshed);
+    }
+  };
 
   server.registerTool(
     "get_connection_status",
@@ -405,7 +643,7 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
       description:
         "Checks local delegated Microsoft authentication without returning or logging any token.",
       inputSchema: z.object({}),
-      outputSchema: GenericOutputSchema,
+      outputSchema: ConnectionStatusOutputSchema,
       annotations: readOnlyAnnotations,
     },
     async () => {
@@ -436,163 +674,142 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
         limit: z.number().int().min(1).max(200).default(50),
         cursor: z.string().min(20).max(128).optional(),
       }),
-      outputSchema: GenericOutputSchema,
+      outputSchema: SearchPoliciesOutputSchema,
       annotations: readOnlyAnnotations,
     },
     async ({ query, category, platform, limit, cursor }) => {
       try {
-        const access = await auth.getAccessContext({
-          allowInteractive: dependencies.config.autoSignIn,
+        return await callGraph(async (access) => {
+          const partition: AuthorizationPartition = {
+            tenantId: access.tenantId,
+            principalId: access.principalId,
+          };
+          const result: SearchPoliciesResult =
+            await policyService.searchPolicies(access.accessToken, partition, {
+              limit,
+              ...(query === undefined ? {} : { query }),
+              ...(category === undefined ? {} : { category }),
+              ...(platform === undefined ? {} : { platform }),
+              ...(cursor === undefined ? {} : { cursor }),
+            });
+          return toolResult(
+            `Found ${result.records.length} matching record${result.records.length === 1 ? "" : "s"} in this page. Use policyId and category together with get_policy_assignments.\n${describePolicySelection(result.records, result.nextCursor !== null)}\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+            result as unknown as Record<string, unknown>,
+          );
         });
-        const result = await policyService.searchPolicies(
-          access.accessToken,
-          { tenantId: access.tenantId, principalId: access.principalId },
-          {
-            limit,
-            ...(query === undefined ? {} : { query }),
-            ...(category === undefined ? {} : { category }),
-            ...(platform === undefined ? {} : { platform }),
-            ...(cursor === undefined ? {} : { cursor }),
-          },
-        );
-        return toolResult(
-          `Found ${result.records.length} matching record${result.records.length === 1 ? "" : "s"} in this page. Use policyId and category together with get_policy_assignments.\n${describePolicySelection(result.records, result.nextCursor !== null)}\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
-          result as unknown as Record<string, unknown>,
-        );
       } catch (error: unknown) {
         return errorResult(error);
       }
     },
   );
 
-  server.registerTool(
-    "list_all_device_assignments",
-    {
-      title: "List assignments targeting All Devices",
-      description:
-        "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
-      inputSchema: z.object({
-        category: PolicyCategorySchema.optional(),
-        platform: z.string().max(100).optional(),
-        limit: z.number().int().min(1).max(200).default(50),
-        cursor: z.string().min(20).max(128).optional(),
-      }),
-      outputSchema: GenericOutputSchema,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ category, platform, limit, cursor }) => {
-      try {
-        const access = await auth.getAccessContext({
-          allowInteractive: dependencies.config.autoSignIn,
-        });
-        const result = await policyService.listAllDeviceAssignments(
-          access.accessToken,
-          { tenantId: access.tenantId, principalId: access.principalId },
-          {
-            limit,
-            ...(category === undefined ? {} : { category }),
-            ...(platform === undefined ? {} : { platform }),
-            ...(cursor === undefined ? {} : { cursor }),
-          },
-        );
-        return toolResult(
-          `Found ${result.assignments.length} direct All Devices assignment${result.assignments.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatTargetAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
-          compactTargetAssignments(result) as unknown as Record<
-            string,
-            unknown
-          >,
-        );
-      } catch (error: unknown) {
-        return errorResult(error);
-      }
-    },
-  );
+  const registerListTool = <TResult>(
+    definition: ListToolDefinition<TResult>,
+  ) => {
+    server.registerTool(
+      definition.name,
+      {
+        title: definition.title,
+        description: definition.description,
+        inputSchema: z.object({
+          category: PolicyCategorySchema.optional(),
+          platform: z.string().max(100).optional(),
+          limit: z.number().int().min(1).max(200).default(50),
+          cursor: z.string().min(20).max(128).optional(),
+        }),
+        outputSchema: definition.outputSchema,
+        annotations: readOnlyAnnotations,
+      },
+      async ({ category, platform, limit, cursor }) => {
+        try {
+          return await callGraph(async (access) => {
+            const result = await definition.run(policyService, access, {
+              limit,
+              ...(category === undefined ? {} : { category }),
+              ...(platform === undefined ? {} : { platform }),
+              ...(cursor === undefined ? {} : { cursor }),
+            });
+            const rendered = definition.render(result);
+            return toolResult(rendered.text, rendered.structured);
+          });
+        } catch (error: unknown) {
+          return errorResult(error);
+        }
+      },
+    );
+  };
 
-  server.registerTool(
-    "list_all_user_assignments",
-    {
-      title: "List assignments targeting All Users",
-      description:
-        "Lists policies and applications that directly target All Users. For questions about apps assigned to All Users, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
-      inputSchema: z.object({
-        category: PolicyCategorySchema.optional(),
-        platform: z.string().max(100).optional(),
-        limit: z.number().int().min(1).max(200).default(50),
-        cursor: z.string().min(20).max(128).optional(),
-      }),
-      outputSchema: GenericOutputSchema,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ category, platform, limit, cursor }) => {
-      try {
-        const access = await auth.getAccessContext({
-          allowInteractive: dependencies.config.autoSignIn,
-        });
-        const result = await policyService.listAllUserAssignments(
-          access.accessToken,
-          { tenantId: access.tenantId, principalId: access.principalId },
-          {
-            limit,
-            ...(category === undefined ? {} : { category }),
-            ...(platform === undefined ? {} : { platform }),
-            ...(cursor === undefined ? {} : { cursor }),
-          },
-        );
-        return toolResult(
-          `Found ${result.assignments.length} direct All Users assignment${result.assignments.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatTargetAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
-          compactTargetAssignments(result) as unknown as Record<
-            string,
-            unknown
-          >,
-        );
-      } catch (error: unknown) {
-        return errorResult(error);
-      }
-    },
-  );
+  registerListTool<AllDeviceAssignmentsResult>({
+    name: "list_all_device_assignments",
+    title: "List assignments targeting All Devices",
+    description:
+      "Lists policies and applications that directly target All Devices. For questions about apps assigned to All Devices, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
+    outputSchema: TargetAssignmentsOutputSchema,
+    run: (service, access, input) =>
+      service.listAllDeviceAssignments(
+        access.accessToken,
+        {
+          tenantId: access.tenantId,
+          principalId: access.principalId,
+        },
+        input,
+      ),
+    render: (result) => ({
+      text: `Found ${result.assignments.length} direct All Devices assignment${result.assignments.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatTargetAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+      structured: compactTargetAssignments(result) as unknown as Record<
+        string,
+        unknown
+      >,
+    }),
+  });
 
-  server.registerTool(
-    "list_unassigned_policies",
-    {
-      title: "List unassigned Intune policies",
-      description:
-        "Lists supported Intune policies and applications whose assignment collection is empty. For unassigned apps, set category to application. Results include stable policy IDs, category IDs, platform metadata, pageSummary, explicit coverage, and an opaque continuation cursor. graphUsage describes only the current tool call; resultCount is the number of records on this page.",
-      inputSchema: z.object({
-        category: PolicyCategorySchema.optional(),
-        platform: z.string().max(100).optional(),
-        limit: z.number().int().min(1).max(200).default(50),
-        cursor: z.string().min(20).max(128).optional(),
-      }),
-      outputSchema: GenericOutputSchema,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ category, platform, limit, cursor }) => {
-      try {
-        const access = await auth.getAccessContext({
-          allowInteractive: dependencies.config.autoSignIn,
-        });
-        const result = await policyService.listUnassignedPolicies(
-          access.accessToken,
-          { tenantId: access.tenantId, principalId: access.principalId },
-          {
-            limit,
-            ...(category === undefined ? {} : { category }),
-            ...(platform === undefined ? {} : { platform }),
-            ...(cursor === undefined ? {} : { cursor }),
-          },
-        );
-        return toolResult(
-          `Found ${result.records.length} unassigned record${result.records.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
-          compactUnassignedPolicies(result) as unknown as Record<
-            string,
-            unknown
-          >,
-        );
-      } catch (error: unknown) {
-        return errorResult(error);
-      }
-    },
-  );
+  registerListTool<AllUserAssignmentsResult>({
+    name: "list_all_user_assignments",
+    title: "List assignments targeting All Users",
+    description:
+      "Lists policies and applications that directly target All Users. For questions about apps assigned to All Users, set category to application. Results include policyId, app or policy name, application intent when available, assignment filters, pageSummary, coverage, and an opaque continuation cursor. resultCount, pageSummary, and graphUsage describe only the current tool call; follow nextCursor for complete coverage.",
+    outputSchema: TargetAssignmentsOutputSchema,
+    run: (service, access, input) =>
+      service.listAllUserAssignments(
+        access.accessToken,
+        {
+          tenantId: access.tenantId,
+          principalId: access.principalId,
+        },
+        input,
+      ),
+    render: (result) => ({
+      text: `Found ${result.assignments.length} direct All Users assignment${result.assignments.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatTargetAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+      structured: compactTargetAssignments(result) as unknown as Record<
+        string,
+        unknown
+      >,
+    }),
+  });
+
+  registerListTool<UnassignedPoliciesResult>({
+    name: "list_unassigned_policies",
+    title: "List unassigned Intune policies",
+    description:
+      "Lists supported Intune policies and applications whose assignment collection is empty. For unassigned apps, set category to application. Results include stable policy IDs, category IDs, platform metadata, pageSummary, explicit coverage, and an opaque continuation cursor. graphUsage describes only the current tool call; resultCount is the number of records on this page.",
+    outputSchema: UnassignedPoliciesOutputSchema,
+    run: (service, access, input) =>
+      service.listUnassignedPolicies(
+        access.accessToken,
+        {
+          tenantId: access.tenantId,
+          principalId: access.principalId,
+        },
+        input,
+      ),
+    render: (result) => ({
+      text: `Found ${result.records.length} unassigned record${result.records.length === 1 ? "" : "s"} in this page.\n${untrustedDataNotice}\n${formatPolicyRecords(result.records)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+      structured: compactUnassignedPolicies(result) as unknown as Record<
+        string,
+        unknown
+      >,
+    }),
+  });
 
   server.registerTool(
     "get_policy_assignments",
@@ -606,28 +823,28 @@ export function createMcpServer(dependencies: ServerDependencies): McpServer {
         limit: z.number().int().min(1).max(200).default(100),
         cursor: z.string().min(20).max(128).optional(),
       }),
-      outputSchema: GenericOutputSchema,
+      outputSchema: PolicyAssignmentsOutputSchema,
       annotations: readOnlyAnnotations,
     },
     async ({ policyId, category, limit, cursor }) => {
       try {
-        const access = await auth.getAccessContext({
-          allowInteractive: dependencies.config.autoSignIn,
+        return await callGraph(async (access) => {
+          const result: PolicyAssignmentsResult =
+            await policyService.getPolicyAssignments(
+              access.accessToken,
+              { tenantId: access.tenantId, principalId: access.principalId },
+              {
+                policyId,
+                category,
+                limit,
+                ...(cursor === undefined ? {} : { cursor }),
+              },
+            );
+          return toolResult(
+            `${untrustedDataNotice}\n${quoteUntrusted(result.policy.displayName)} [policyId: ${quoteUntrusted(result.policy.id)}; category: ${result.policy.categoryId}] has ${result.assignments.length} assignment record${result.assignments.length === 1 ? "" : "s"} in this page.\n${formatPolicyAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
+            result as unknown as Record<string, unknown>,
+          );
         });
-        const result = await policyService.getPolicyAssignments(
-          access.accessToken,
-          { tenantId: access.tenantId, principalId: access.principalId },
-          {
-            policyId,
-            category,
-            limit,
-            ...(cursor === undefined ? {} : { cursor }),
-          },
-        );
-        return toolResult(
-          `${untrustedDataNotice}\n${quoteUntrusted(result.policy.displayName)} [policyId: ${quoteUntrusted(result.policy.id)}; category: ${result.policy.categoryId}] has ${result.assignments.length} assignment record${result.assignments.length === 1 ? "" : "s"} in this page.\n${formatPolicyAssignments(result.assignments)}\n${describeContinuation(result.nextCursor)}\n${describeCoverage(result.coverage)}`,
-          result as unknown as Record<string, unknown>,
-        );
       } catch (error: unknown) {
         return errorResult(error);
       }

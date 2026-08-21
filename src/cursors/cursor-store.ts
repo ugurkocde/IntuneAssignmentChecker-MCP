@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 
+export const CURSOR_TTL_MS = 10 * 60 * 1_000;
+
 interface CursorEntry<T> {
   readonly authorizationPartition: string;
   readonly kind: string;
@@ -17,19 +19,18 @@ export class CursorError extends Error {
 }
 
 export class CursorStore {
+  static readonly defaultTtlMs = CURSOR_TTL_MS;
+
   private readonly entries = new Map<string, CursorEntry<unknown>>();
 
   constructor(
-    private readonly ttlMs = 10 * 60 * 1_000,
+    private readonly ttlMs = CURSOR_TTL_MS,
     private readonly maximumEntries = 1_000,
   ) {}
 
   create<T>(kind: string, authorizationPartition: string, value: T): string {
     this.prune();
-    if (this.entries.size >= this.maximumEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest !== undefined) this.entries.delete(oldest);
-    }
+    if (this.entries.size >= this.maximumEntries) this.evictEarliestExpiry();
     const token = randomBytes(24).toString("base64url");
     this.entries.set(token, {
       authorizationPartition,
@@ -61,6 +62,18 @@ export class CursorStore {
     validate?.(value);
     this.entries.delete(token);
     return value;
+  }
+
+  private evictEarliestExpiry(): void {
+    let earliestToken: string | undefined;
+    let earliestExpiry = Number.POSITIVE_INFINITY;
+    for (const [token, entry] of this.entries) {
+      if (entry.expiresAt < earliestExpiry) {
+        earliestExpiry = entry.expiresAt;
+        earliestToken = token;
+      }
+    }
+    if (earliestToken !== undefined) this.entries.delete(earliestToken);
   }
 
   private prune(): void {

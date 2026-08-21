@@ -13,6 +13,7 @@ import {
 import open from "open";
 
 import { type AppConfig, CORE_GRAPH_SCOPES, GUID_PATTERN } from "../config.js";
+import { logger } from "../logger.js";
 import { redactSensitiveText } from "../security/sanitize.js";
 import {
   AuthConfigurationError,
@@ -191,6 +192,7 @@ export class AuthManager {
 
   async getAccessContext(options?: {
     readonly allowInteractive?: boolean;
+    readonly forceRefresh?: boolean;
   }): Promise<AccessContext> {
     if (this.config.clientId === null) throw new AuthConfigurationError();
 
@@ -201,6 +203,7 @@ export class AuthManager {
         const result = await initialized.application.acquireTokenSilent({
           account,
           scopes: [...CORE_GRAPH_SCOPES],
+          ...(options?.forceRefresh === true ? { forceRefresh: true } : {}),
         });
         return this.toAccessContext(result);
       } catch (error: unknown) {
@@ -220,6 +223,9 @@ export class AuthManager {
       );
     }
 
+    logger.warn(
+      "A tool call requested an interactive Microsoft sign-in; opening the browser now.",
+    );
     return this.toAccessContext(await this.login("browser"));
   }
 

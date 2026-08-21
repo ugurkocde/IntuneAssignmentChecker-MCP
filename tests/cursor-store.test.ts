@@ -43,4 +43,35 @@ describe("CursorStore", () => {
     );
     vi.useRealTimers();
   });
+
+  it("evicts the earliest-expiring cursor when the store is full", () => {
+    vi.useFakeTimers();
+    const store = new CursorStore(10_000, 2);
+    const first = store.create("search", "tenant-a", { page: 1 });
+    vi.advanceTimersByTime(1);
+    const second = store.create("search", "tenant-a", { page: 2 });
+    vi.advanceTimersByTime(1);
+    // Filling the store again must evict the first (earliest-expiring)
+    // cursor, not the newest one.
+    const third = store.create("search", "tenant-a", { page: 3 });
+    expect(() => store.consume("search", "tenant-a", first)).toThrow(
+      /invalid|expired|used/i,
+    );
+    expect(store.consume("search", "tenant-a", second)).toEqual({ page: 2 });
+    expect(store.consume("search", "tenant-a", third)).toEqual({ page: 3 });
+    vi.useRealTimers();
+  });
+
+  it("keeps a cursor usable when capacity is freed by pruning alone", () => {
+    vi.useFakeTimers();
+    const store = new CursorStore(50, 1);
+    const expiring = store.create("search", "tenant-a", { page: 1 });
+    vi.advanceTimersByTime(51);
+    const fresh = store.create("search", "tenant-a", { page: 2 });
+    expect(store.consume("search", "tenant-a", fresh)).toEqual({ page: 2 });
+    expect(() => store.consume("search", "tenant-a", expiring)).toThrow(
+      /expired/i,
+    );
+    vi.useRealTimers();
+  });
 });

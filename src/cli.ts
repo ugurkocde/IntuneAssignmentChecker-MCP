@@ -2,10 +2,19 @@ import { AuthManager, type LoginMethod } from "./auth/auth-manager.js";
 import { loadConfig } from "./config.js";
 import { redactSensitiveText } from "./security/sanitize.js";
 
-export async function runCli(args: readonly string[]): Promise<number> {
+export interface CliDependencies {
+  readonly auth?: Pick<AuthManager, "login" | "logout" | "getStatus">;
+}
+
+export const CLI_USAGE =
+  "Usage: intune-assignment-checker-mcp [login [--device-code] | logout | status | --version]\n";
+
+export async function runCli(
+  args: readonly string[],
+  dependencies: CliDependencies = {},
+): Promise<number> {
   const command = args[0];
-  const config = loadConfig();
-  const auth = new AuthManager(config);
+  const auth = dependencies.auth ?? new AuthManager(loadConfig());
 
   try {
     if (command === "login") {
@@ -33,9 +42,7 @@ export async function runCli(args: readonly string[]): Promise<number> {
       return status.state === "connected" ? 0 : 1;
     }
 
-    process.stderr.write(
-      "Usage: intune-assignment-checker-mcp [login [--device-code] | logout | status]\n",
-    );
+    process.stderr.write(CLI_USAGE);
     return 2;
   } catch (error: unknown) {
     process.stderr.write(`${redactSensitiveText(error)}\n`);

@@ -152,9 +152,7 @@ describe("MCP server contract", () => {
       expect(modelText.text).toContain(
         "4 records across 2 duplicate-name groups.",
       );
-      expect(modelText.text).toContain(
-        "graphReportedIsAssigned: unknown (unverified",
-      );
+      expect(modelText.text).not.toContain("graphReportedIsAssigned");
       expect(modelText.text.match(/^\d+\. /gm)).toHaveLength(6);
       expect(modelText.text).not.toMatch(/^7\. Fake record/gm);
     }
@@ -384,7 +382,8 @@ describe("MCP server contract", () => {
     if (firstModelText?.type === "text") {
       expect(firstModelText.text).toContain("single-use nextCursor");
       expect(firstModelText.text).toContain(cursor);
-      expect(firstModelText.text).toContain("assignment-1");
+      expect(firstModelText.text).toContain("intent: “required”");
+      expect(firstModelText.text).toContain("target: AllDevices");
       expect(firstModelText.text).toContain(
         "No source failures were recorded for this page",
       );
@@ -438,9 +437,9 @@ describe("MCP server contract", () => {
     if (completeModelText?.type === "text") {
       expect(completeModelText.text.match(/policyId:/g)).toHaveLength(6);
       expect(completeModelText.text.match(/^\d+\. /gm)).toHaveLength(6);
-      for (let number = 1; number <= 6; number += 1) {
-        expect(completeModelText.text).toContain(`assignment-${number}`);
-      }
+      expect(completeModelText.text.match(/target: AllDevices/g)).toHaveLength(
+        6,
+      );
       expect(completeModelText.text).toContain(
         "No continuation cursor was returned.",
       );
@@ -566,13 +565,143 @@ describe("MCP server contract", () => {
     expect(modelText).toMatchObject({ type: "text" });
     if (modelText?.type === "text") {
       expect(modelText.text.match(/^\d+\. /gm)).toHaveLength(2);
-      expect(modelText.text).toContain("assignment-1");
-      expect(modelText.text).toContain("assignment-2");
+      expect(modelText.text).toContain("targetType: AllDevices");
+      expect(modelText.text).toContain("targetType: AllUsers");
       expect(modelText.text).toContain(`policyId: “${policyId}”`);
       expect(modelText.text).toContain("category: application");
-      expect(modelText.text).toContain("… [truncated]");
       expect(modelText.text).not.toContain("�");
       expect(modelText.text.length).toBeLessThan(3_000);
     }
+  });
+
+  it("maps a Graph 404 for an unknown policyId to an actionable not_found result", async () => {
+    const policyId = "11111111-1111-4111-8111-111111111111";
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: () =>
+        Promise.resolve({
+          accessToken: "token",
+          tenantId: "tenant-a",
+          principalId: "principal-a",
+          accountUsername: "admin@example.com",
+          accountName: "Admin",
+          grantedScopes: CORE_GRAPH_SCOPES,
+          expiresOn: null,
+        }),
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+      fetchImplementation: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "ResourceNotFound",
+                message: "The requested object was not found.",
+              },
+            }),
+            { status: 404 },
+          ),
+        ),
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "get_policy_assignments",
+      arguments: { policyId, category: "application", limit: 100 },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "not_found",
+      httpStatus: 404,
+      code: "ResourceNotFound",
+    });
+    const modelText = result.content.find((item) => item.type === "text");
+    if (modelText?.type === "text") {
+      expect(modelText.text).toContain("search_policies");
+    }
+  });
+
+  it("retries once with a silently refreshed token before demanding reauthorization", async () => {
+    const authorizationHeaders: string[] = [];
+    const accessOptions: Array<Record<string, unknown> | undefined> = [];
+    let accessCalls = 0;
+    const authManager: Pick<AuthManager, "getStatus" | "getAccessContext"> = {
+      getStatus: () => Promise.reject(new Error("Not used by this test.")),
+      getAccessContext: (options) => {
+        accessCalls += 1;
+        accessOptions.push(options);
+        return Promise.resolve({
+          accessToken: accessCalls === 1 ? "stale-token" : "fresh-token",
+          tenantId: "tenant-a",
+          principalId: "principal-a",
+          accountUsername: "admin@example.com",
+          accountName: "Admin",
+          grantedScopes: CORE_GRAPH_SCOPES,
+          expiresOn: null,
+        });
+      },
+    };
+    const server = createMcpServer({
+      config: loadConfig({}),
+      authManager,
+      fetchImplementation: (_request, init) => {
+        const header = new Headers(init?.headers).get("Authorization") ?? "";
+        authorizationHeaders.push(header);
+        if (header.endsWith("stale-token")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "InvalidAuthenticationToken",
+                  message: "Access token validation failure.",
+                },
+              }),
+              { status: 401 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ value: [] }), { status: 200 }),
+        );
+      },
+    });
+    const client = new Client({ name: "contract-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    closeCallbacks.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    const result = await client.callTool({
+      name: "search_policies",
+      arguments: { category: "configurationPolicy", limit: 10 },
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      status: "ok",
+      resultCount: 0,
+    });
+    expect(authorizationHeaders).toHaveLength(2);
+    expect(authorizationHeaders[0]).toContain("stale-token");
+    expect(authorizationHeaders[1]).toContain("fresh-token");
+    expect(accessOptions[0]).toMatchObject({ allowInteractive: true });
+    expect(accessOptions[1]).toMatchObject({
+      allowInteractive: false,
+      forceRefresh: true,
+    });
   });
 });

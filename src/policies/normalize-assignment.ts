@@ -117,16 +117,12 @@ export function normalizeAssignmentRecord(options: {
   return {
     schemaVersion: 1,
     tenantId,
-    subjectType: null,
-    subjectId: null,
-    subjectName: null,
     categoryId: policy.categoryId,
     category: policy.category,
     policyId: policy.id,
     policyName: policy.displayName,
     platform: policy.platform,
     roleScopeTagIds: policy.roleScopeTagIds,
-    roleScopeTags: [],
     assignmentId: sanitizeGraphText(assignment.id, 256),
     assignmentMode: targetDetails.assignmentMode,
     targetType: targetDetails.targetType,
@@ -138,8 +134,6 @@ export function normalizeAssignmentRecord(options: {
     filterMode: filterReference?.filterMode ?? null,
     filterRule: filter?.rule ?? null,
     filterPlatform: filter?.platform ?? null,
-    effectiveState: null,
-    reasonChain: [],
     assignmentReason:
       sanitizeGraphText(assignmentReason, 500) ?? assignmentReason,
     // This is record provenance. Graph's assignment.source describes policy-set
